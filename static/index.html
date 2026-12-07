@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TripSplit — Collaborative Group Trip Planner & Smart Settlement</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <button id="btn-home" class="brand-btn" title="All Trips">
+            <span class="brand-logo">TS</span>
+            <span class="brand-name">TripSplit</span>
+          </button>
+          <span id="live-pill" class="live-pill hidden" title="Real-time SSE connection">
+            <span class="live-dot"></span>
+            <span id="live-text">Live</span>
+          </span>
+        </div>
+
+        <div id="topbar-trip-actions" class="topbar-actions hidden">
+          <div class="persona-picker" title="Active member identity">
+            <span class="persona-label">Acting as:</span>
+            <select id="active-member-select" aria-label="Switch active member"></select>
+            <span id="active-role-badge" class="role-badge">Member</span>
+          </div>
+          <button id="btn-share-trip" class="btn btn-ghost btn-sm">Invite</button>
+          <button id="btn-quick-expense" class="btn btn-primary btn-sm">+ Expense</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="container">
+      <!-- Landing / Trips Home View -->
+      <section id="home-view" class="view">
+        <div class="hero-card">
+          <div class="hero-copy">
+            <span class="eyebrow">Collaborative Trip Planner &amp; Smart Settlement</span>
+            <h1>Plan multi-stop trips together. Settle every rupee fairly.</h1>
+            <p class="hero-sub">
+              Build shared routes with different travel modes, track expenses with automatic late-joiner &amp; early-leaver rules, and get a minimised end-of-trip settlement plan.
+            </p>
+            <div class="hero-cta">
+              <button id="btn-open-demo" class="btn btn-primary btn-lg">Explore Rajasthan Trip Demo</button>
+              <button id="btn-open-create-modal" class="btn btn-outline btn-lg">+ Create New Trip</button>
+              <button id="btn-open-join-modal" class="btn btn-ghost btn-lg">Join with Code</button>
+            </div>
+          </div>
+          <div class="hero-highlights">
+            <div class="mini-stat">
+              <strong>Multi-Stop</strong>
+              <span>Insert stops mid-trip &amp; pick Car, Train, Bus, Flight, Bike or Walk per leg</span>
+            </div>
+            <div class="mini-stat">
+              <strong>Late-Joiner Smart</strong>
+              <span>Day 4 joiners aren't charged Day 1–3 costs unless Admin overrides</span>
+            </div>
+            <div class="mini-stat">
+              <strong>Exact &amp; Minimised</strong>
+              <span>Minor-unit rounding + debt simplification cuts circular transfers</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>Active &amp; Recent Trips</h2>
+          <button id="btn-reset-demo" class="btn btn-ghost btn-sm">Reset Rajasthan Demo</button>
+        </div>
+        <div id="trips-grid" class="trips-grid"></div>
+      </section>
+
+      <!-- Active Trip Workspace View -->
+      <section id="trip-view" class="view hidden">
+        <div class="trip-banner card">
+          <div class="trip-banner-main">
+            <div class="trip-title-row">
+              <h1 id="trip-title">—</h1>
+              <span id="trip-status-badge" class="status-pill active">Active</span>
+              <span id="trip-demo-badge" class="demo-pill hidden">Demo</span>
+            </div>
+            <div class="trip-meta-row">
+              <span id="trip-route-summary">—</span>
+              <span class="dot-sep">•</span>
+              <span id="trip-dates-summary">—</span>
+              <span class="dot-sep">•</span>
+              <span>Join Code: <strong id="trip-join-code" class="code-chip">—</strong></span>
+            </div>
+          </div>
+          <div class="trip-banner-stats">
+            <div class="kpi-mini">
+              <span class="kpi-label">Total Spend</span>
+              <strong id="banner-total-spend">₹0</strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">Members</span>
+              <strong id="banner-member-count">0</strong>
+            </div>
+            <div class="kpi-mini">
+              <span class="kpi-label">Stops</span>
+              <strong id="banner-stop-count">0</strong>
+            </div>
+            <div class="trip-banner-btns">
+              <button id="btn-close-reopen-trip" class="btn btn-amber btn-sm">Close Trip &amp; Settle</button>
+            </div>
+          </div>
+        </div>
+
+        <nav class="tab-bar" role="tablist">
+          <button class="tab-btn active" data-tab="route">Route &amp; Map</button>
+          <button class="tab-btn" data-tab="expenses">Expenses <span id="tab-exp-count" class="count-pill">0</span></button>
+          <button class="tab-btn" data-tab="balances">Live Balances</button>
+          <button class="tab-btn" data-tab="settlement">Settlement &amp; Analytics</button>
+          <button class="tab-btn" data-tab="members">Members &amp; Activity</button>
+        </nav>
+
+        <!-- Tab 1: Route & Map -->
+        <div id="tab-route" class="tab-panel active">
+          <div class="route-layout">
+            <div class="card route-card">
+              <div class="card-header">
+                <div>
+                  <h2>Multi-Stop Route Timeline</h2>
+                  <p class="muted">Insert stops anywhere, reorder, set stay durations, and choose travel modes per leg.</p>
+                </div>
+                <button id="btn-add-stop-top" class="btn btn-primary btn-sm">+ Add Stop</button>
+              </div>
+              <div id="route-timeline" class="route-timeline"></div>
+            </div>
+
+            <div class="route-side">
+              <div class="card map-card">
+                <div class="card-header">
+                  <div>
+                    <h3>Route Map</h3>
+                    <p class="muted">Interactive stops &amp; travel legs</p>
+                  </div>
+                  <span id="map-mode-badge" class="badge-soft">Live Map</span>
+                </div>
+                <div id="leaflet-map" class="leaflet-map"></div>
+                <div id="svg-route-map" class="svg-route-map"></div>
+              </div>
+
+              <div id="suggestions-card" class="card suggestions-card hidden">
+                <div class="card-header">
+                  <div>
+                    <h3 id="sugg-title">Stop Guide</h3>
+                    <p id="sugg-subtitle" class="muted">Places, local food &amp; travel tips</p>
+                  </div>
+                  <button id="btn-close-sugg" class="btn btn-ghost btn-xs">Close</button>
+                </div>
+                <div id="sugg-body" class="sugg-body"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Expenses -->
+        <div id="tab-expenses" class="tab-panel hidden">
+          <div class="card">
+            <div class="card-header wrap-header">
+              <div>
+                <h2>Shared Expenses</h2>
+                <p class="muted">Late joiners and early leavers are automatically excluded from out-of-window expenses unless Admin overrides.</p>
+              </div>
+              <div class="filter-bar">
+                <input id="exp-search" type="search" placeholder="Search title or payer..." class="input-sm" />
+                <select id="exp-cat-filter" class="input-sm">
+                  <option value="all">All Categories</option>
+                  <option value="stay">Stay</option>
+                  <option value="food">Food</option>
+                  <option value="transport">Transport</option>
+                  <option value="activities">Activities</option>
+                  <option value="shopping">Shopping</option>
+                  <option value="other">Other</option>
+                </select>
+                <button id="btn-add-expense-tab" class="btn btn-primary btn-sm">+ Add Expense</button>
+              </div>
+            </div>
+            <div id="expenses-list" class="expenses-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Live Balances -->
+        <div id="tab-balances" class="tab-panel hidden">
+          <div class="balances-grid" id="balances-cards"></div>
+          <div class="card mt-16">
+            <div class="card-header">
+              <div>
+                <h3>Live Simplified Preview</h3>
+                <p class="muted">Current minimum transfers needed if the trip settled right now</p>
+              </div>
+            </div>
+            <div id="live-settlement-preview" class="settlement-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Settlement & Analytics -->
+        <div id="tab-settlement" class="tab-panel hidden">
+          <div id="closed-banner" class="alert-banner hidden"></div>
+
+          <div class="analytics-kpis" id="analytics-kpis"></div>
+
+          <div class="charts-grid">
+            <div class="card">
+              <div class="card-header">
+                <h3>Category-wise Breakdown</h3>
+              </div>
+              <div id="chart-category" class="chart-box"></div>
+            </div>
+            <div class="card">
+              <div class="card-header">
+                <h3>Day-wise Spending Trend</h3>
+              </div>
+              <div id="chart-daily" class="chart-box"></div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-header">
+              <div>
+                <h3>Paid vs. Consumed Breakdown</h3>
+                <p class="muted">Compares how much each person paid upfront against their actual consumed share</p>
+              </div>
+            </div>
+            <div id="chart-paid-consumed" class="chart-box"></div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-header wrap-header">
+              <div>
+                <h3>Minimised Settlement Plan</h3>
+                <p class="muted">Exact deterministic debt simplification removing circular debts</p>
+              </div>
+              <div class="action-row">
+                <button id="btn-copy-settlement" class="btn btn-outline btn-sm">Copy Summary</button>
+                <button id="btn-export-csv" class="btn btn-ghost btn-sm">Export CSV</button>
+                <button id="btn-print-report" class="btn btn-ghost btn-sm">Print Report</button>
+              </div>
+            </div>
+            <div id="final-settlement-list" class="settlement-list"></div>
+          </div>
+        </div>
+
+        <!-- Tab 5: Members & Activity -->
+        <div id="tab-members" class="tab-panel hidden">
+          <div class="members-layout">
+            <div class="card">
+              <div class="card-header wrap-header">
+                <div>
+                  <h3>Trip Group Members</h3>
+                  <p class="muted">Manage roles, join timestamps, and early departures.</p>
+                </div>
+                <button id="btn-add-member-direct" class="btn btn-primary btn-sm">+ Add / Invite Member</button>
+              </div>
+              <div id="members-list" class="members-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>Live Activity Feed</h3>
+              </div>
+              <div id="activity-feed" class="activity-feed"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal Backdrop -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button id="modal-close" class="btn btn-ghost btn-xs">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
