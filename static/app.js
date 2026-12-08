@@ -137,6 +137,7 @@
     const container = document.getElementById("toast-container");
     const el = document.createElement("div");
     el.className = `toast ${type}`;
+    el.setAttribute("role", type === "error" ? "alert" : "status");
     el.textContent = message;
     container.appendChild(el);
     setTimeout(() => el.remove(), 3800);
@@ -240,7 +241,9 @@
     document.getElementById("topbar-trip-actions").classList.add("hidden");
     document.getElementById("live-pill").classList.add("hidden");
     history.replaceState(null, "", "/");
-    loadTrips().catch((e) => toast(e.message, "error"));
+    loadTrips()
+      .then(() => document.getElementById("home-trips-heading").focus())
+      .catch((e) => toast(e.message, "error"));
   }
 
   /* ================= TRIP WORKSPACE ================= */
@@ -262,7 +265,10 @@
     history.replaceState(null, "", `/?trip=${tripId}`);
 
     renderTripAll();
-    if (reconnectSse) connectSSE(tripId);
+    if (reconnectSse) {
+      document.getElementById("trip-title").focus();
+      connectSSE(tripId);
+    }
   }
 
   function connectSSE(tripId) {
@@ -421,11 +427,11 @@
               <span class="stop-type-tag">${stop.stop_type}</span>
             </div>
             <div class="stop-actions">
-              <button class="btn btn-ghost btn-xs" data-sugg-stop="${stop.id}" title="Places to visit & food">Guide</button>
-              <button class="btn btn-ghost btn-xs" data-edit-stop="${stop.id}">Edit</button>
-              ${idx > 0 ? `<button class="btn btn-ghost btn-xs" data-move-stop="${stop.id}" data-dir="-1" title="Move up">↑</button>` : ""}
-              ${idx < t.stops.length - 1 ? `<button class="btn btn-ghost btn-xs" data-move-stop="${stop.id}" data-dir="1" title="Move down">↓</button>` : ""}
-              ${t.stops.length > 2 ? `<button class="btn btn-ghost btn-xs" data-del-stop="${stop.id}" title="Remove stop">✕</button>` : ""}
+              <button class="btn btn-ghost btn-xs" data-sugg-stop="${stop.id}" aria-label="Open travel guide for ${escapeHtml(stop.name)}">Guide</button>
+              <button class="btn btn-ghost btn-xs" data-edit-stop="${stop.id}" aria-label="Edit ${escapeHtml(stop.name)} stop">Edit</button>
+              ${idx > 0 ? `<button class="btn btn-ghost btn-xs" data-move-stop="${stop.id}" data-dir="-1" aria-label="Move ${escapeHtml(stop.name)} earlier in the route" title="Move up">↑</button>` : ""}
+              ${idx < t.stops.length - 1 ? `<button class="btn btn-ghost btn-xs" data-move-stop="${stop.id}" data-dir="1" aria-label="Move ${escapeHtml(stop.name)} later in the route" title="Move down">↓</button>` : ""}
+              ${t.stops.length > 2 ? `<button class="btn btn-ghost btn-xs" data-del-stop="${stop.id}" aria-label="Remove ${escapeHtml(stop.name)} from the route" title="Remove stop">✕</button>` : ""}
             </div>
           </div>
           ${timeBits.length ? `<div class="stop-times">${timeBits.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>` : ""}
@@ -444,10 +450,10 @@
           <div class="leg-connector">
             <div class="leg-mode-group">
               <span>${escapeHtml(stop.name)} → ${escapeHtml(nextStop.name)}</span>
-              ${leg ? `<select class="leg-mode-select" data-leg-id="${leg.id}">${modeOptions}</select>` : ""}
+              ${leg ? `<label class="sr-only" for="leg-mode-${leg.id}">Travel mode from ${escapeHtml(stop.name)} to ${escapeHtml(nextStop.name)}</label><select id="leg-mode-${leg.id}" class="leg-mode-select" data-leg-id="${leg.id}">${modeOptions}</select>` : ""}
               ${estTxt ? `<span class="leg-est">${estTxt}</span>` : ""}
             </div>
-            <button class="btn btn-outline btn-xs" data-insert-at="${idx + 1}">+ Insert Stop Here</button>
+            <button class="btn btn-outline btn-xs" data-insert-at="${idx + 1}" aria-label="Insert Stop Here, between ${escapeHtml(stop.name)} and ${escapeHtml(nextStop.name)}">+ Insert Stop Here</button>
           </div>
         `);
       }
@@ -562,7 +568,15 @@
       nodes += `<text x="${x}" y="${y + 26}" text-anchor="middle" font-size="11" fill="#0f172a" font-weight="600">${escapeHtml(s.name.slice(0, 11))}</text>`;
     });
 
-    el.innerHTML = `<svg viewBox="0 0 ${width} 86" width="100%" height="86">${lines}${nodes}</svg>`;
+    const routeSummary = stops.map((stop, index) => {
+      const leg = index < stops.length - 1
+        ? trip.legs.find((item) => item.from_stop_id === stop.id && item.to_stop_id === stops[index + 1].id)
+        : null;
+      return leg
+        ? `${stop.name} by ${leg.travel_mode} to ${stops[index + 1].name}`
+        : stop.name;
+    }).join(". ");
+    el.innerHTML = `<svg role="img" aria-label="Route diagram. ${escapeHtml(routeSummary)}" viewBox="0 0 ${width} 86" width="100%" height="86" focusable="false">${lines}${nodes}</svg>`;
   }
 
   async function loadStopGuide(stopId) {
@@ -695,8 +709,8 @@
           <div class="expense-right">
             <div class="expense-amount">${escapeHtml(e.formatted_amount)}</div>
             <div style="display:flex;gap:6px">
-              <button class="btn btn-ghost btn-xs" data-edit-exp="${e.id}" ${t.status === "closed" ? "disabled" : ""}>Edit</button>
-              <button class="btn btn-danger btn-xs" data-del-exp="${e.id}" ${t.status === "closed" ? "disabled" : ""}>Delete</button>
+              <button class="btn btn-ghost btn-xs" data-edit-exp="${e.id}" aria-label="Edit expense ${escapeHtml(e.title)}" ${t.status === "closed" ? "disabled" : ""}>Edit</button>
+              <button class="btn btn-danger btn-xs" data-del-exp="${e.id}" aria-label="Delete expense ${escapeHtml(e.title)}" ${t.status === "closed" ? "disabled" : ""}>Delete</button>
             </div>
           </div>
         </div>
@@ -826,7 +840,7 @@
 
     el.innerHTML = `
       <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
-        <svg width="150" height="150" viewBox="0 0 150 150">
+        <svg aria-hidden="true" focusable="false" width="150" height="150" viewBox="0 0 150 150">
           ${arcs}
           <text x="75" y="72" text-anchor="middle" font-size="11" fill="#64748b">Total</text>
           <text x="75" y="88" text-anchor="middle" font-size="13" font-weight="800" fill="#0f172a">${fmtMoney(fin.total_spend, currency)}</text>
@@ -860,7 +874,9 @@
       })
       .join("");
 
-    el.innerHTML = `<svg viewBox="0 0 ${width} 182" width="100%" height="182">${bars}</svg>`;
+    const trendSummary = days.map((day) => `${day.date}: ${fmtMoney(day.amount, currency)}`).join("; ");
+    const dataList = days.map((day) => `<li>${escapeHtml(day.date)}: ${escapeHtml(fmtMoney(day.amount, currency))}</li>`).join("");
+    el.innerHTML = `<svg role="img" aria-label="Daily spending by date. ${escapeHtml(trendSummary)}" viewBox="0 0 ${width} 182" width="100%" height="182" focusable="false">${bars}</svg><ul class="sr-only" aria-label="Daily spending values">${dataList}</ul>`;
   }
 
   function renderPaidConsumedChart(fin, currency) {
@@ -918,7 +934,7 @@
           <span class="settlement-amt">${escapeHtml(s.formatted)}</span>
           ${
             allowMark && (isCurrentAdmin() || [s.from_member_id, s.to_member_id].includes(state.activeMemberId))
-              ? `<button class="btn ${s.is_paid ? "btn-emerald" : "btn-outline"} btn-xs" data-mark-settlement='${JSON.stringify({
+              ? `<button class="btn ${s.is_paid ? "btn-emerald" : "btn-outline"} btn-xs" aria-pressed="${s.is_paid}" aria-label="${s.is_paid ? "Mark as unpaid" : "Mark as paid"}: ${escapeHtml(s.from_name)} pays ${escapeHtml(s.to_name)} ${escapeHtml(s.formatted)}" data-mark-settlement='${JSON.stringify({
                   from_member_id: s.from_member_id,
                   to_member_id: s.to_member_id,
                   amount_minor: s.amount_minor,
@@ -980,10 +996,10 @@
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${
               admin
-                ? `<button class="btn btn-ghost btn-xs" data-toggle-role="${m.id}">${m.role === "admin" ? "Make Member" : "Make Admin"}</button>
-                   <button class="btn btn-outline btn-xs" data-edit-member="${m.id}">Join / Leave</button>`
+                ? `<button class="btn btn-ghost btn-xs" data-toggle-role="${m.id}" aria-label="${m.role === "admin" ? `Make ${escapeHtml(m.name)} a member` : `Make ${escapeHtml(m.name)} an admin`}">${m.role === "admin" ? "Make Member" : "Make Admin"}</button>
+                   <button class="btn btn-outline btn-xs" data-edit-member="${m.id}" aria-label="Edit ${escapeHtml(m.name)}'s trip membership">Join / Leave</button>`
                 : canSelfLeave
-                ? `<button class="btn btn-danger btn-xs" data-self-leave="${m.id}">Mark Myself Left</button>`
+                ? `<button class="btn btn-danger btn-xs" data-self-leave="${m.id}" aria-label="Mark ${escapeHtml(m.name)} as left">Mark Myself Left</button>`
                 : ""
             }
           </div>
@@ -1326,7 +1342,9 @@
                 : ""
             }
           </div>
-          <div id="exp-participants-box" class="form-grid" style="gap:6px"></div>
+          <fieldset id="exp-participants-box" class="form-grid participant-fieldset">
+          <legend class="sr-only">People included in this expense</legend>
+        </fieldset>
           <div id="exp-split-preview" class="muted" style="margin-top:8px"></div>
         </div>
 
@@ -1360,7 +1378,7 @@
       const allowOverride = Boolean(overrideChk?.checked);
       const splitType = splitSel.value;
 
-      partBox.innerHTML = t.members
+      partBox.innerHTML = `<legend class="sr-only">People included in this expense</legend>` + t.members
         .map((m) => {
           const elig = checkEligibilityClient(m, expDate);
           const lockedOut = !elig.ok && !allowOverride;
@@ -1390,7 +1408,7 @@
             </label>
             ${
               splitType !== "equal"
-                ? `<input type="number" step="0.01" min="0" class="p-val input-sm" style="width:105px" placeholder="${splitType === "exact" ? "Amount" : splitType === "percentage" ? "%" : "Weight"}" value="${escapeHtml(defaultVal)}" ${lockedOut ? "disabled" : ""} />`
+                ? `<input type="number" step="0.01" min="0" class="p-val input-sm" aria-label="${splitType === "exact" ? "Amount" : splitType === "percentage" ? "Percentage" : "Weight"} for ${escapeHtml(m.name)}" placeholder="${splitType === "exact" ? "Amount" : splitType === "percentage" ? "%" : "Weight"}" value="${escapeHtml(defaultVal)}" ${lockedOut ? "disabled" : ""} />`
                 : ""
             }
           </div>`;
@@ -1687,6 +1705,7 @@
     document.getElementById("btn-add-stop-top").addEventListener("click", () => openStopModal(null, null));
     document.getElementById("btn-close-sugg").addEventListener("click", () => {
       document.getElementById("suggestions-card").classList.add("hidden");
+      document.querySelector("[data-sugg-stop]")?.focus();
     });
 
     document.getElementById("btn-add-member-direct").addEventListener("click", () => {
