@@ -2,7 +2,7 @@
 
 TripSplit is a multi-user collaborative web application built for planning multi-stop group trips, tracking shared expenses with automatic late-joiner/early-leaver rules, and generating minimised end-of-trip debt settlements.
 
-**Live site:** https://app-a687600705b05c6d.up.railway.app
+**Live site:** https://tripsplit-9spf.onrender.com
 
 ---
 
