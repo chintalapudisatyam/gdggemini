@@ -2,19 +2,36 @@
 
 TripSplit is a multi-user collaborative web application built for planning multi-stop group trips, tracking shared expenses with automatic late-joiner/early-leaver rules, and generating minimised end-of-trip debt settlements.
 
+**Chosen vertical:** TripSplit, the collaborative group travel planner and expense settlement challenge from GDG IIT Patna × Hack2Skill.
+
 **Live site:** https://tripsplit-9spf.onrender.com
 
+### Try the evaluator flow
+
+1. On the home page, open **Explore Rajasthan Trip Demo**. The seeded itinerary includes the Ajmer stop inserted between Jaipur and Pushkar.
+2. In **Expenses**, open the split details for the ₹9,000 hotel and ₹2,400 dinner. Neha joined on December 4, so neither includes her. The ₹1,200 scooter rental includes all four travelers.
+3. Act as **Aman**, select **Close Trip & Settle**, and open **Settlement & Analytics**. The demo totals ₹19,500 across five expenses. The plan asks Karan to pay Aman ₹4,900, Neha ₹1,200, and Riya ₹100.
+4. To try collaboration, create a fresh trip and use its invite in a separate browser profile or private window. Add a stop in one window and watch the route update in the other.
+
+The Rajasthan demo is a shared public playground with synthetic data and a role switcher. **Reset Rajasthan Demo** restores its starting state for everyone.
+
 ---
+
+## Screenshots
+
+![Rajasthan demo with a five-stop route and travel modes](docs/rajasthan-route.jpg)
+
+![Closed Rajasthan trip with cost charts and three settlement transfers](docs/rajasthan-settlement.jpg)
 
 ## Core Features
 
 ### 1. Trip & Group Management
 - Create trips with **name, origin, destination, start/end dates, and base currency** (`INR`, `USD`, `EUR`, `GBP`, `JPY`, etc.).
-- Invite members via a **6-character join code** or **shareable link** (`/join/<CODE>`).
+- Invite members via a **12-character join code** or **shareable link** (`/join/<CODE>`).
 - **Mid-trip joining**: New members joining an ongoing trip automatically get their `joined_at` timestamp recorded.
 - **Early departure**: Members can leave or be marked inactive from a specific date/time (`left_at`), preventing them from being charged for later expenses.
-- **Roles**: **Trip Admin** (manages roles, member join/leave windows, trip settings, close/reopen trip, and admin overrides on out-of-window splits) and **Member**.
-- **Real-time Collaboration**: Live updates across connected browsers via **Server-Sent Events (SSE)** plus optimistic version concurrency (`409 Conflict` detection) to prevent concurrent edit corruption.
+- **Roles and private workspaces**: Trip creators are admins. Invitees join as members and can be promoted by an admin. Each private trip requires an authenticated membership session for its details, live stream, exports and changes. The app uses an HttpOnly, same-site cookie for browser sessions.
+- **Real-time Collaboration**: Live updates across connected browsers via **Server-Sent Events (SSE)** plus an atomic version check inside the database transaction. Stale writes return HTTP 409, and the app reloads the latest trip and keeps the open form available for reference. Reopen the editor to apply changes to the latest version.
 
 ### 2. Multi-Stop Route Planning
 - Supports an origin, destination, and **any number of intermediate stops**.
@@ -39,6 +56,14 @@ TripSplit is a multi-user collaborative web application built for planning multi
 
 ## How Late-Joiner, Early-Leaver & Settlement Logic Works
 
+### Assumptions
+
+- A date-only expense treats a same-day join as eligible. A time-specific expense is compared with the effective join and departure times. A date-only departure starts at midnight. Timed fields without an offset use a shared trip clock, and server-recorded timestamps use UTC.
+- Each browser profile keeps one identity per private trip. Invitations are bearer links intended for the group. Members sharing a display name can use distinct names. Users can test several roles using the synthetic public demo.
+- Trip expenses use one base currency. An expense in a different currency uses a manually supplied exchange rate. The base currency is fixed after expenses have been entered.
+- A closed trip accepts updates to payment status from the payer, recipient, or trip admin. Reopening is blocked while transfers are marked paid so a revised plan cannot silently replace a recorded payment.
+- Settlement is guaranteed minimal for at most 14 non-zero balances. Larger groups use a bounded greedy simplification, and their transfer count may exceed the optimum.
+
 ### Late-Joiner & Early-Leaver Rule (`app/settlement.py`)
 1. Every member has `joined_at` and optional `left_at` timestamps.
 2. When an expense is dated at `expense_at`:
@@ -59,7 +84,8 @@ TripSplit is a multi-user collaborative web application built for planning multi
 3. **Real-Time SSE Sync & Live Activity Feed**: Instant updates across open tabs with an auditable activity log.
 4. **Pre-filled "Rajasthan Trip" Demo (`RAJ2026`)**: One-click demo matching the 5-stop, 4-member, Day-4 late-joiner scenario (`Delhi → Jaipur → Ajmer → Pushkar → Udaipur`), plus a **Reset Demo** button.
 5. **Additional Split Modes & Multi-Currency Support**: Percentage & Weighted Share splits alongside Equal and Exact, plus optional foreign-currency conversion to the trip's base currency.
-6. **Settlement Tracking & Exports**: Mark individual settlement transfers as paid, copy WhatsApp-ready summaries, export CSV/JSON, or print the trip report.
+6. **Trip Assistant** recommends an action using trip status, group size, expenses, membership role, and unsettled balances. It can open the invite, first expense, live balances, or settlement view.
+7. **Settlement Tracking & Exports**: Mark individual settlement transfers as paid, copy WhatsApp-ready summaries, export CSV/JSON, or print the trip report.
 
 ---
 
@@ -75,23 +101,25 @@ TripSplit is a multi-user collaborative web application built for planning multi
 
 ```bash
 # 1. Clone / enter project directory
-cd tripsplit
+git clone https://github.com/chintalapudisatyam/promptwarsXgdg.git
+cd promptwarsXgdg
 
 # 2. Create virtual environment & install dependencies
 uv sync
-# (or with pip: python -m venv .venv && pip install -r requirements.txt)
+# With pip, create and activate a virtual environment, then run pip install -r requirements.txt.
 
 # 3. Optional: copy environment variables
 cp .env.example .env
 
 # 4. Run the application
-uv run python main.py
+uv run --env-file .env python main.py
+# Or use uv run python main.py to use the defaults.
 # App runs at http://127.0.0.1:8000
 ```
 
 ### Run Automated Tests
 ```bash
-uv run python -m pytest -v
+uv run --locked python -m pytest -v
 ```
 
 ---
@@ -105,7 +133,16 @@ See `.env.example`:
 
 ---
 
+## Verification
+
+The test suite covers the seeded scenario, late joiners, early departures, subset and exact splits, circular settlements, route insertion and mode updates, isolated browser sessions, stale writes, invalid expense rollback, and payment recording on closed trips.
+
+The repository uses one branch, `main`. The app uses FastAPI, SQLAlchemy, Leaflet, and OpenStreetMap tiles. See the dependency manifests for versions. The base app runs without an API key.
+
 ## Deployment
-Ready to deploy to **Render**, **Railway**, or any Docker host:
+
+Use **Render**, **Railway**, or a Docker host:
 - **Render**: Includes `render.yaml` and `Procfile` (`uvicorn app.main:app --host 0.0.0.0 --port $PORT`).
 - **Docker**: Includes `Dockerfile` exposing port `8000`.
+
+For a durable production deployment, point `DATABASE_URL` to PostgreSQL or mount persistent storage and place the SQLite file on that mount. Render's default service filesystem is ephemeral, so an unmounted SQLite database can reset on redeploy. Use a single app worker for instant SSE notifications. Refresh remains available to retrieve the current database state.

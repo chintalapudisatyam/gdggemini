@@ -10,9 +10,9 @@ DATABASE_URL = os.getenv(
     f"sqlite:///{(BASE_DIR / 'tripsplit.db').as_posix()}",
 )
 
-# Normalize Heroku/Render style postgres:// URLs for SQLAlchemy 2.x
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+# Use the installed psycopg driver with connection URLs supplied by hosting providers.
+if DATABASE_URL.startswith(("postgres://", "postgresql://")):
+    DATABASE_URL = "postgresql+psycopg://" + DATABASE_URL.split("://", 1)[1]
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 APP_ENV = os.getenv("APP_ENV", "development").strip()

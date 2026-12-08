@@ -5,18 +5,19 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 from pathlib import Path
 import secrets
 import string
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import update
+from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.database import Base, engine, get_db, session_scope
 from app.models import (
@@ -83,25 +84,26 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="TripSplit API", version="1.0.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+SESSION_COOKIE_PREFIX = "tripsplit_member_"
+
+
+@app.middleware("http")
+async def protect_private_responses(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/trips"):
+        response.headers["Cache-Control"] = "private, no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-def _generate_join_code(db: Session) -> str:
+def _generate_join_code() -> str:
     alphabet = string.ascii_uppercase + "23456789"
-    for _ in range(20):
-        code = "".join(secrets.choice(alphabet) for _ in range(6))
-        if not db.query(Trip).filter(Trip.join_code == code).first():
-            return code
-    return secrets.token_hex(4).upper()
+    return "".join(secrets.choice(alphabet) for _ in range(12))
 
 
 def _parse_dt(value: Optional[str], default_time: str = "00:00:00") -> Optional[datetime]:
@@ -109,15 +111,14 @@ def _parse_dt(value: Optional[str], default_time: str = "00:00:00") -> Optional[
         return None
     val = value.strip()
     if len(val) == 10:
-        return datetime.fromisoformat(f"{val}T{default_time}")
-    if len(val) == 16:
-        return datetime.fromisoformat(f"{val}:00")
-    # Strip trailing Z or timezone offset to keep naive UTC/local consistent
-    if val.endswith("Z"):
-        val = val[:-1]
-    if "+" in val[10:]:
-        val = val.split("+", 1)[0]
-    return datetime.fromisoformat(val)
+        val = f"{val}T{default_time}"
+    try:
+        dt = datetime.fromisoformat(val)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Enter a valid date and time.") from exc
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 def _compute_duration_minutes(arrival_at: Optional[str], departure_at: Optional[str]) -> Optional[int]:
@@ -128,7 +129,7 @@ def _compute_duration_minutes(arrival_at: Optional[str], departure_at: Optional[
         d = _parse_dt(departure_at)
         if a and d and d >= a:
             return int((d - a).total_seconds() // 60)
-    except ValueError:
+    except HTTPException:
         return None
     return None
 
@@ -137,12 +138,12 @@ def _get_trip_or_404(db: Session, trip_id: int) -> Trip:
     trip = (
         db.query(Trip)
         .options(
-            joinedload(Trip.members),
-            joinedload(Trip.stops),
-            joinedload(Trip.legs),
-            joinedload(Trip.expenses).joinedload(Expense.shares),
-            joinedload(Trip.settlement_payments),
-            joinedload(Trip.activities),
+            selectinload(Trip.members),
+            selectinload(Trip.stops),
+            selectinload(Trip.legs),
+            selectinload(Trip.expenses).selectinload(Expense.shares),
+            selectinload(Trip.settlement_payments),
+            selectinload(Trip.activities),
         )
         .filter(Trip.id == trip_id)
         .first()
@@ -152,42 +153,63 @@ def _get_trip_or_404(db: Session, trip_id: int) -> Trip:
     return trip
 
 
-def _resolve_actor(
-    db: Session,
-    trip: Trip,
-    x_member_id: Optional[int] = None,
-    x_session_token: Optional[str] = None,
-) -> Optional[Member]:
-    members_by_id = {m.id: m for m in trip.members}
-    if x_session_token:
-        for m in trip.members:
-            if m.session_token == x_session_token:
-                return m
-    if x_member_id is not None and x_member_id in members_by_id:
-        return members_by_id[x_member_id]
+def _session_cookie(trip_id: int) -> str:
+    return f"{SESSION_COOKIE_PREFIX}{trip_id}"
+
+
+def _set_session_cookie(response: Response, request: Request, trip_id: int, token: str) -> None:
+    response.set_cookie(
+        _session_cookie(trip_id),
+        token,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        path="/api/trips",
+        max_age=60 * 60 * 24 * 90,
+    )
+
+
+def _resolve_actor(trip: Trip, request: Request) -> Optional[Member]:
+    if trip.is_demo and (demo_member_id := request.headers.get("X-Member-Id")):
+        return next((member for member in trip.members if str(member.id) == demo_member_id), None)
+    token = request.headers.get("X-Session-Token") or request.cookies.get(_session_cookie(trip.id))
+    if token and token.isascii():
+        for member in trip.members:
+            if member.session_token and secrets.compare_digest(member.session_token, token):
+                return member
     return None
 
 
-def _require_admin(
-    db: Session,
-    trip: Trip,
-    x_member_id: Optional[int],
-    x_session_token: Optional[str],
-) -> Member:
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Select or join as a trip member first.")
+def _require_actor(trip: Trip, request: Request) -> Member:
+    actor = _resolve_actor(trip, request)
+    if actor is None:
+        raise HTTPException(status_code=401, detail="Join the trip using its invite link or code first.")
+    return actor
+
+
+def _require_admin(trip: Trip, request: Request) -> Member:
+    actor = _require_actor(trip, request)
     if actor.role != "admin":
         raise HTTPException(status_code=403, detail="Only a Trip Admin can perform this action.")
     return actor
 
 
-def _check_trip_version(trip: Trip, expected_version: Optional[int]) -> None:
-    if expected_version is not None and trip.version != expected_version:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Trip was updated concurrently (expected version {expected_version}, current {trip.version}). Refreshing latest data.",
-        )
+def _reserve_trip_version(db: Session, trip: Trip, expected_version: Optional[int] = None) -> None:
+    current_version = trip.version
+    detail = "Another member updated this trip. Review the latest changes and try again."
+    if expected_version is not None and current_version != expected_version:
+        raise HTTPException(status_code=409, detail=detail)
+
+    result = db.execute(
+        update(Trip)
+        .where(Trip.id == trip.id, Trip.version == current_version)
+        .values(version=current_version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail=detail)
+    # The conditional write and all following changes commit or roll back together.
+    set_committed_value(trip, "version", current_version + 1)
 
 
 def _log_activity(db: Session, trip_id: int, actor_name: str, action: str, summary: str) -> None:
@@ -396,15 +418,26 @@ def get_meta():
 
 
 @app.get("/api/trips")
-def list_trips(db: Session = Depends(get_db)):
+def list_trips(request: Request, db: Session = Depends(get_db)):
+    session_ids = [
+        int(key.removeprefix(SESSION_COOKIE_PREFIX))
+        for key in request.cookies
+        if key.startswith(SESSION_COOKIE_PREFIX)
+        and key.removeprefix(SESSION_COOKIE_PREFIX).isascii()
+        and key.removeprefix(SESSION_COOKIE_PREFIX).isdigit()
+        and len(key.removeprefix(SESSION_COOKIE_PREFIX)) <= 10
+    ]
     trips = (
         db.query(Trip)
-        .options(joinedload(Trip.members), joinedload(Trip.stops), joinedload(Trip.expenses))
+        .filter(Trip.is_demo.is_(True) | Trip.id.in_(session_ids))
+        .options(selectinload(Trip.members), selectinload(Trip.stops), selectinload(Trip.expenses))
         .order_by(Trip.is_demo.desc(), Trip.id.desc())
         .all()
     )
     result = []
     for t in trips:
+        if not t.is_demo and not _resolve_actor(t, request):
+            continue
         total_minor = sum(e.amount_minor for e in t.expenses)
         result.append({
             "id": t.id,
@@ -435,14 +468,14 @@ async def reset_demo_trip(db: Session = Depends(get_db)):
 
 
 @app.post("/api/trips", status_code=201)
-def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
+def create_trip(payload: TripCreate, request: Request, response: Response, db: Session = Depends(get_db)):
     currency = payload.base_currency.upper()
     if currency not in CURRENCY_META:
         raise HTTPException(status_code=400, detail=f"Unsupported currency: {currency}")
     if payload.end_date < payload.start_date:
         raise HTTPException(status_code=400, detail="End date cannot be before start date.")
 
-    join_code = _generate_join_code(db)
+    join_code = _generate_join_code()
     trip = Trip(
         name=payload.name.strip(),
         origin=payload.origin.strip(),
@@ -513,6 +546,7 @@ def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
     db.commit()
 
     full = _get_trip_or_404(db, trip.id)
+    _set_session_cookie(response, request, trip.id, token)
     return {
         "trip": _serialize_trip(full),
         "member": {
@@ -528,7 +562,7 @@ def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
 def preview_join_trip(join_code: str, db: Session = Depends(get_db)):
     trip = (
         db.query(Trip)
-        .options(joinedload(Trip.members), joinedload(Trip.stops))
+        .options(selectinload(Trip.members), selectinload(Trip.stops))
         .filter(Trip.join_code == join_code.strip().upper())
         .first()
     )
@@ -549,10 +583,13 @@ def preview_join_trip(join_code: str, db: Session = Depends(get_db)):
 
 
 @app.post("/api/trips/join/{join_code}", status_code=201)
-async def join_trip(join_code: str, payload: JoinTripRequest, db: Session = Depends(get_db)):
+async def join_trip(
+    join_code: str, payload: JoinTripRequest, request: Request, response: Response,
+    db: Session = Depends(get_db),
+):
     trip = (
         db.query(Trip)
-        .options(joinedload(Trip.members))
+        .options(selectinload(Trip.members))
         .filter(Trip.join_code == join_code.strip().upper())
         .first()
     )
@@ -560,44 +597,45 @@ async def join_trip(join_code: str, payload: JoinTripRequest, db: Session = Depe
         raise HTTPException(status_code=404, detail="Invalid join code. Trip not found.")
 
     clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Enter a name with at least one visible character.")
     existing_same_name = next(
-        (m for m in trip.members if m.name.lower() == clean_name.lower()), None
+        (member for member in trip.members if member.name.casefold() == clean_name.casefold()), None
     )
     if existing_same_name:
-        token = existing_same_name.session_token or secrets.token_urlsafe(24)
-        existing_same_name.session_token = token
-        db.commit()
+        actor = _resolve_actor(trip, request)
+        if actor is None or actor.id != existing_same_name.id or not actor.session_token:
+            raise HTTPException(status_code=409, detail="That name is already used on this trip. Choose a distinct name.")
+        _set_session_cookie(response, request, trip.id, actor.session_token)
         full = _get_trip_or_404(db, trip.id)
         return {
             "trip": _serialize_trip(full),
             "member": {
-                "id": existing_same_name.id,
-                "name": existing_same_name.name,
-                "role": existing_same_name.role,
-                "session_token": token,
+                "id": actor.id,
+                "name": actor.name,
+                "role": actor.role,
+                "session_token": actor.session_token,
             },
             "rejoined": True,
         }
 
-    try:
-        joined_dt = _parse_dt(payload.joined_at, "00:00:00") if payload.joined_at else utcnow()
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid joined_at date/time format.")
+    if trip.status == "closed":
+        raise HTTPException(status_code=400, detail="This trip is closed. Ask the trip admin to reopen it before joining.")
+    _reserve_trip_version(db, trip)
+    joined_dt = _parse_dt(payload.joined_at, "00:00:00") or utcnow()
 
-    role = payload.role if payload.role in ("admin", "member") else "member"
     color = AVATAR_PALETTE[len(trip.members) % len(AVATAR_PALETTE)]
     token = secrets.token_urlsafe(24)
     member = Member(
         trip_id=trip.id,
         name=clean_name,
-        role=role,
+        role="member",
         avatar_color=color,
         joined_at=joined_dt,
         is_active=True,
         session_token=token,
     )
     db.add(member)
-    trip.version += 1
     _log_activity(
         db,
         trip.id,
@@ -609,6 +647,7 @@ async def join_trip(join_code: str, payload: JoinTripRequest, db: Session = Depe
 
     full = _get_trip_or_404(db, trip.id)
     await realtime_hub.publish(trip.id, "member_joined", {"member_name": clean_name})
+    _set_session_cookie(response, request, trip.id, token)
     return {
         "trip": _serialize_trip(full),
         "member": {
@@ -622,22 +661,24 @@ async def join_trip(join_code: str, payload: JoinTripRequest, db: Session = Depe
 
 
 @app.get("/api/trips/{trip_id}")
-def get_trip(trip_id: int, db: Session = Depends(get_db)):
+def get_trip(trip_id: int, request: Request, response: Response, db: Session = Depends(get_db)):
     trip = _get_trip_or_404(db, trip_id)
-    return {"trip": _serialize_trip(trip)}
+    actor = _resolve_actor(trip, request) if trip.is_demo else _require_actor(trip, request)
+    if actor and request.headers.get("X-Session-Token") and actor.session_token:
+        _set_session_cookie(response, request, trip.id, actor.session_token)
+    return {"trip": _serialize_trip(trip), "viewer_id": actor.id if actor else None}
 
 
 @app.patch("/api/trips/{trip_id}")
 async def update_trip(
     trip_id: int,
     payload: TripUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _require_admin(db, trip, x_member_id, x_session_token)
-    _check_trip_version(trip, payload.expected_version)
+    actor = _require_admin(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
 
     if payload.name is not None:
         trip.name = payload.name.strip()
@@ -649,15 +690,18 @@ async def update_trip(
         trip.start_date = payload.start_date
     if payload.end_date is not None:
         trip.end_date = payload.end_date
+    _parse_dt(trip.start_date)
+    _parse_dt(trip.end_date)
     if trip.end_date < trip.start_date:
         raise HTTPException(status_code=400, detail="End date cannot be before start date.")
     if payload.base_currency is not None:
         curr = payload.base_currency.upper()
         if curr not in CURRENCY_META:
             raise HTTPException(status_code=400, detail=f"Unsupported currency: {curr}")
+        if curr != trip.base_currency and trip.expenses:
+            raise HTTPException(status_code=400, detail="Keep the current currency while the trip has expenses.")
         trip.base_currency = curr
 
-    trip.version += 1
     _log_activity(db, trip.id, actor.name, "trip_updated", f"{actor.name} updated trip settings.")
     db.commit()
 
@@ -669,15 +713,14 @@ async def update_trip(
 @app.post("/api/trips/{trip_id}/close")
 async def close_trip(
     trip_id: int,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _require_admin(db, trip, x_member_id, x_session_token)
+    actor = _require_admin(trip, request)
+    _reserve_trip_version(db, trip)
     trip.status = "closed"
     trip.closed_at = utcnow()
-    trip.version += 1
     _log_activity(
         db,
         trip.id,
@@ -695,15 +738,16 @@ async def close_trip(
 @app.post("/api/trips/{trip_id}/reopen")
 async def reopen_trip(
     trip_id: int,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _require_admin(db, trip, x_member_id, x_session_token)
+    actor = _require_admin(trip, request)
+    _reserve_trip_version(db, trip)
+    if any(payment.is_paid for payment in trip.settlement_payments):
+        raise HTTPException(status_code=400, detail="The trip has recorded payments. Clear any incorrectly marked payments before reopening.")
     trip.status = "active"
     trip.closed_at = None
-    trip.version += 1
     _log_activity(db, trip.id, actor.name, "trip_reopened", f"{actor.name} reopened the trip.")
     db.commit()
 
@@ -717,15 +761,12 @@ async def update_member(
     trip_id: int,
     member_id: int,
     payload: MemberUpdateRequest,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    if not actor:
-        raise HTTPException(status_code=401, detail="Select or join as a trip member first.")
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
 
     target = next((m for m in trip.members if m.id == member_id), None)
     if not target:
@@ -736,6 +777,8 @@ async def update_member(
         actor.id == target.id
         and payload.role is None
         and payload.joined_at is None
+        and not payload.clear_left_at
+        and payload.is_active is not True
         and (payload.is_active is False or payload.left_at is not None)
     )
     if actor.role != "admin" and not is_self_leave:
@@ -751,27 +794,22 @@ async def update_member(
         target.role = payload.role
 
     if payload.joined_at is not None:
-        try:
-            target.joined_at = _parse_dt(payload.joined_at, "00:00:00")
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid joined_at format.")
+        target.joined_at = _parse_dt(payload.joined_at, "00:00:00")
 
     if payload.clear_left_at or payload.is_active is True:
         target.is_active = True
         target.left_at = None
         summary = f"{target.name} was marked active again."
     elif payload.is_active is False or payload.left_at is not None:
-        try:
-            left_dt = _parse_dt(payload.left_at, "00:00:00") if payload.left_at else utcnow()
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid left_at format.")
+        left_dt = _parse_dt(payload.left_at, "00:00:00") or utcnow()
         target.is_active = False
         target.left_at = left_dt
         summary = f"{target.name} marked as left/inactive from {left_dt.strftime('%Y-%m-%d %H:%M')}."
     else:
         summary = f"Updated {target.name}'s membership ({target.role})."
 
-    trip.version += 1
+    if target.left_at and target.left_at < target.joined_at:
+        raise HTTPException(status_code=400, detail="Departure cannot be before the member joined.")
     _log_activity(db, trip.id, actor.name, "member_updated", summary)
     db.commit()
 
@@ -784,14 +822,13 @@ async def update_member(
 async def add_stop(
     trip_id: int,
     payload: StopCreate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
+    actor_name = actor.name
 
     if payload.travel_mode_from_prev not in VALID_TRAVEL_MODES:
         raise HTTPException(status_code=400, detail="Invalid travel mode.")
@@ -854,7 +891,6 @@ async def add_stop(
         preferred_modes[(new_stop.id, next_stop.id)] = inherited_mode or "car"
 
     _sync_stop_types_and_legs(db, trip, preferred_modes)
-    trip.version += 1
     _log_activity(
         db,
         trip.id,
@@ -874,14 +910,13 @@ async def update_stop(
     trip_id: int,
     stop_id: int,
     payload: StopUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
+    actor_name = actor.name
 
     stop = next((s for s in trip.stops if s.id == stop_id), None)
     if not stop:
@@ -912,7 +947,6 @@ async def update_stop(
 
     stop.version += 1
     _sync_stop_types_and_legs(db, trip)
-    trip.version += 1
     _log_activity(db, trip.id, actor_name, "stop_updated", f"{actor_name} updated stop '{stop.name}'.")
     db.commit()
 
@@ -925,13 +959,13 @@ async def update_stop(
 async def delete_stop(
     trip_id: int,
     stop_id: int,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip)
+    actor_name = actor.name
 
     if len(trip.stops) <= 2:
         raise HTTPException(
@@ -949,7 +983,6 @@ async def delete_stop(
     db.flush()
 
     _sync_stop_types_and_legs(db, trip)
-    trip.version += 1
     _log_activity(db, trip.id, actor_name, "stop_removed", f"{actor_name} removed stop '{stop_name}'.")
     db.commit()
 
@@ -962,14 +995,13 @@ async def delete_stop(
 async def reorder_stops(
     trip_id: int,
     payload: StopReorderRequest,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
+    actor_name = actor.name
 
     existing_ids = {s.id for s in trip.stops}
     if set(payload.stop_ids) != existing_ids or len(payload.stop_ids) != len(existing_ids):
@@ -980,7 +1012,6 @@ async def reorder_stops(
         by_id[sid].position = idx
 
     _sync_stop_types_and_legs(db, trip)
-    trip.version += 1
     _log_activity(db, trip.id, actor_name, "route_reordered", f"{actor_name} reordered the trip route.")
     db.commit()
 
@@ -994,14 +1025,13 @@ async def update_leg(
     trip_id: int,
     leg_id: int,
     payload: LegUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
+    actor_name = actor.name
 
     if payload.travel_mode not in VALID_TRAVEL_MODES:
         raise HTTPException(status_code=400, detail=f"Invalid travel mode. Must be one of {VALID_TRAVEL_MODES}")
@@ -1023,7 +1053,6 @@ async def update_leg(
     if payload.notes is not None:
         leg.notes = payload.notes
 
-    trip.version += 1
     stops_map = {s.id: s.name for s in trip.stops}
     _log_activity(
         db,
@@ -1051,7 +1080,11 @@ def _validate_and_build_shares(
 ) -> list[tuple[int, int, Optional[float], bool]]:
     members_by_id = {m.id: m for m in trip.members}
 
+    if amount_minor <= 0:
+        raise HTTPException(status_code=400, detail="Amount is below one minor unit in the trip currency.")
     if not participants:
+        if split_type != "equal":
+            raise HTTPException(status_code=400, detail="Select participants and enter their split amounts or weights.")
         # Auto-select eligible members on expense_at
         eligible_ids = [
             m.id
@@ -1118,13 +1151,12 @@ def _validate_and_build_shares(
 async def add_expense(
     trip_id: int,
     payload: ExpenseCreate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
 
     if trip.status == "closed":
         raise HTTPException(status_code=400, detail="Trip is closed. Reopen the trip to add new expenses.")
@@ -1179,7 +1211,7 @@ async def add_expense(
         is_fixed_cost=payload.is_fixed_cost,
         stop_id=payload.stop_id,
         notes=payload.notes.strip(),
-        created_by_id=actor.id if actor else payer.id,
+        created_by_id=actor.id,
     )
     db.add(exp)
     db.flush()
@@ -1195,8 +1227,7 @@ async def add_expense(
             )
         )
 
-    trip.version += 1
-    actor_name = actor.name if actor else payer.name
+    actor_name = actor.name
     _log_activity(
         db,
         trip.id,
@@ -1216,13 +1247,12 @@ async def update_expense(
     trip_id: int,
     expense_id: int,
     payload: ExpenseUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    _check_trip_version(trip, payload.expected_version)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip, payload.expected_version)
     if trip.status == "closed":
         raise HTTPException(status_code=400, detail="Trip is closed. Reopen the trip to edit expenses.")
 
@@ -1245,8 +1275,11 @@ async def update_expense(
         exp.has_explicit_time = bool(payload.has_explicit_time) or ("T" in payload.expense_date)
     if payload.is_fixed_cost is not None:
         exp.is_fixed_cost = payload.is_fixed_cost
-    if payload.stop_id is not None:
-        exp.stop_id = payload.stop_id if payload.stop_id > 0 else None
+    if "stop_id" in payload.model_fields_set:
+        stop_id = payload.stop_id if payload.stop_id and payload.stop_id > 0 else None
+        if stop_id and not any(stop.id == stop_id for stop in trip.stops):
+            raise HTTPException(status_code=400, detail="Selected stop does not belong to this trip.")
+        exp.stop_id = stop_id
     if payload.notes is not None:
         exp.notes = payload.notes.strip()
 
@@ -1267,7 +1300,10 @@ async def update_expense(
             else to_minor(payload.amount * rate, trip.base_currency)
         )
 
-    if payload.participants is not None or payload.amount is not None or payload.split_type is not None:
+    if any(
+        field in payload.model_fields_set
+        for field in ("participants", "amount", "split_type", "expense_date")
+    ):
         from app.schemas import ShareInput
 
         participants_arg = payload.participants
@@ -1307,8 +1343,7 @@ async def update_expense(
             )
 
     exp.version += 1
-    trip.version += 1
-    actor_name = actor.name if actor else "Trip Member"
+    actor_name = actor.name
     _log_activity(db, trip.id, actor_name, "expense_updated", f"{actor_name} updated expense '{exp.title}'.")
     db.commit()
 
@@ -1321,12 +1356,12 @@ async def update_expense(
 async def delete_expense(
     trip_id: int,
     expense_id: int,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip)
     if trip.status == "closed":
         raise HTTPException(status_code=400, detail="Trip is closed. Reopen to delete expenses.")
 
@@ -1337,8 +1372,7 @@ async def delete_expense(
     title = exp.title
     trip.expenses.remove(exp)
     db.delete(exp)
-    trip.version += 1
-    actor_name = actor.name if actor else "Trip Member"
+    actor_name = actor.name
     _log_activity(db, trip.id, actor_name, "expense_deleted", f"{actor_name} deleted expense '{title}'.")
     db.commit()
 
@@ -1351,13 +1385,24 @@ async def delete_expense(
 async def mark_settlement_paid(
     trip_id: int,
     payload: SettlementMarkPaid,
+    request: Request,
     db: Session = Depends(get_db),
-    x_member_id: Optional[int] = Header(default=None),
-    x_session_token: Optional[str] = Header(default=None),
 ):
     trip = _get_trip_or_404(db, trip_id)
-    actor = _resolve_actor(db, trip, x_member_id, x_session_token)
-    actor_name = actor.name if actor else "Trip Member"
+    actor = _require_actor(trip, request)
+    _reserve_trip_version(db, trip)
+    if trip.status != "closed":
+        raise HTTPException(status_code=400, detail="Close the trip before recording settlement payments.")
+    financials = compute_trip_financials(trip.members, trip.expenses, trip.base_currency)
+    transfer = (payload.from_member_id, payload.to_member_id, payload.amount_minor)
+    if not any(
+        (item["from_member_id"], item["to_member_id"], item["amount_minor"]) == transfer
+        for item in financials["settlements"]
+    ):
+        raise HTTPException(status_code=400, detail="That transfer is not in the current settlement plan.")
+    if actor.role != "admin" and actor.id not in transfer[:2]:
+        raise HTTPException(status_code=403, detail="Only the payer, recipient or trip admin can update this payment.")
+    actor_name = actor.name
 
     existing = next(
         (
@@ -1384,7 +1429,6 @@ async def mark_settlement_paid(
             )
         )
 
-    trip.version += 1
     _log_activity(
         db,
         trip.id,
@@ -1400,34 +1444,42 @@ async def mark_settlement_paid(
 
 
 @app.get("/api/trips/{trip_id}/export")
-def export_trip(trip_id: int, format: str = Query(default="csv"), db: Session = Depends(get_db)):
+def export_trip(trip_id: int, request: Request, format: str = Query(default="csv"), db: Session = Depends(get_db)):
     trip = _get_trip_or_404(db, trip_id)
+    if not trip.is_demo:
+        _require_actor(trip, request)
     data = _serialize_trip(trip)
     if format == "json":
         return JSONResponse(content=data)
 
+    def spreadsheet_text(value: str) -> str:
+        # Keep user text literal when a spreadsheet opens the CSV.
+        if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")):
+            return "'" + value
+        return value
+
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Trip", data["name"], "Currency", data["base_currency"], "Status", data["status"]])
+    writer.writerow(["Trip", spreadsheet_text(data["name"]), "Currency", data["base_currency"], "Status", data["status"]])
     writer.writerow([])
     writer.writerow(["Date", "Title", "Category", "Paid By", "Amount", "Split Type", "Fixed Cost", "Shares"])
     for exp in data["expenses"]:
         share_str = "; ".join(f"{s['member_name']}: {s['amount']}" for s in exp["shares"])
         writer.writerow([
             exp["expense_date"],
-            exp["title"],
+            spreadsheet_text(exp["title"]),
             exp["category"],
-            exp["paid_by_name"],
+            spreadsheet_text(exp["paid_by_name"]),
             exp["amount"],
             exp["split_type"],
             "Yes" if exp["is_fixed_cost"] else "No",
-            share_str,
+            spreadsheet_text(share_str),
         ])
     writer.writerow([])
     writer.writerow(["Settlement Plan (Minimised Transactions)"])
     writer.writerow(["From", "To", "Amount", "Paid"])
     for s in data["financials"]["settlements"]:
-        writer.writerow([s["from_name"], s["to_name"], s["formatted"], "Yes" if s["is_paid"] else "No"])
+        writer.writerow([spreadsheet_text(s["from_name"]), spreadsheet_text(s["to_name"]), s["formatted"], "Yes" if s["is_paid"] else "No"])
 
     filename = f"tripsplit-{trip.join_code.lower()}.csv"
     return Response(
@@ -1448,9 +1500,12 @@ async def stop_suggestions(
 
 @app.get("/api/trips/{trip_id}/events")
 async def trip_events(trip_id: int, request: Request, db: Session = Depends(get_db)):
-    if not db.query(Trip.id).filter(Trip.id == trip_id).first():
+    trip = db.query(Trip).options(selectinload(Trip.members)).filter(Trip.id == trip_id).first()
+    if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
-
+    if not trip.is_demo:
+        _require_actor(trip, request)
+    db.close()
     queue = realtime_hub.subscribe(trip_id)
 
     async def event_stream():

@@ -30,7 +30,6 @@ class TripUpdate(BaseModel):
 class JoinTripRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     joined_at: Optional[str] = None  # ISO datetime or YYYY-MM-DD; defaults to server UTC/local now
-    role: str = Field(default="member")  # Usually member; admin can invite/promote
 
 
 class MemberUpdateRequest(BaseModel):

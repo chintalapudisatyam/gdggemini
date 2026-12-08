@@ -28,7 +28,7 @@
     currentTrip: null,
     activeTab: "route",
     activeMemberId: null,
-    sessions: loadSessions(),
+    modalTrigger: null,
     sse: null,
     leafletMap: null,
     leafletLayer: null,
@@ -36,30 +36,34 @@
     expCat: "all",
   };
 
-  function loadSessions() {
+  async function migrateSavedSessions() {
+    let saved;
     try {
-      return JSON.parse(localStorage.getItem("tripsplit_sessions") || "{}");
+      saved = JSON.parse(localStorage.getItem("tripsplit_sessions") || "{}");
     } catch {
-      return {};
+      return;
+    }
+    for (const [tripId, session] of Object.entries(saved || {})) {
+      if (!/^\d+$/.test(tripId) || typeof session?.token !== "string") continue;
+      try {
+        await api(`/api/trips/${tripId}`, { headers: { "X-Session-Token": session.token } });
+        delete saved[tripId];
+      } catch {
+        // Leave the old token available for a retry if the server is offline.
+      }
+    }
+    try {
+      if (Object.keys(saved || {}).length) localStorage.setItem("tripsplit_sessions", JSON.stringify(saved));
+      else localStorage.removeItem("tripsplit_sessions");
+    } catch {
+      // Browsers that block local storage still support current cookie sessions.
     }
   }
 
-  function saveSession(tripId, memberId, token) {
-    state.sessions[String(tripId)] = { memberId, token };
-    localStorage.setItem("tripsplit_sessions", JSON.stringify(state.sessions));
-  }
-
-  function getActorHeaders(tripId = state.currentTrip?.id) {
+  function getActorHeaders() {
     const headers = { "Content-Type": "application/json" };
-    if (!tripId) return headers;
-    const sess = state.sessions[String(tripId)];
-    if (state.activeMemberId) {
+    if (state.currentTrip?.is_demo && state.activeMemberId) {
       headers["X-Member-Id"] = String(state.activeMemberId);
-    } else if (sess?.memberId) {
-      headers["X-Member-Id"] = String(sess.memberId);
-    }
-    if (sess?.token && (!state.activeMemberId || Number(sess.memberId) === Number(state.activeMemberId))) {
-      headers["X-Session-Token"] = sess.token;
     }
     return headers;
   }
@@ -75,10 +79,21 @@
     const isJson = res.headers.get("content-type")?.includes("application/json");
     const data = isJson ? await res.json() : null;
     if (!res.ok) {
-      const msg = data?.detail || `Request failed (${res.status})`;
-      if (res.status === 409 && state.currentTrip) {
-        toast(msg, "error");
-        await openTrip(state.currentTrip.id, false);
+      const detail = data?.detail;
+      const msg = Array.isArray(detail)
+        ? detail.map((item) => `${item.loc?.at(-1) || "Input"}: ${item.msg}`).join(" ")
+        : detail || `Request failed (${res.status})`;
+      if (res.status === 409 && state.currentTrip && !path.includes("/join/")) {
+        await openTrip(state.currentTrip.id, false).catch(() => {});
+        const modal = document.getElementById("modal-backdrop");
+        if (!modal.classList.contains("hidden") && !document.getElementById("modal-conflict")) {
+          const warning = document.createElement("p");
+          warning.id = "modal-conflict";
+          warning.className = "form-conflict";
+          warning.setAttribute("role", "alert");
+          warning.textContent = "The trip changed while you were editing. Your entries are still here. Close and reopen this editor to apply them to the latest trip.";
+          document.getElementById("modal-body").prepend(warning);
+        }
       }
       throw new Error(msg);
     }
@@ -128,21 +143,39 @@
   }
 
   function openModal(title, html) {
+    const backdrop = document.getElementById("modal-backdrop");
+    const body = document.getElementById("modal-body");
+    if (backdrop.classList.contains("hidden")) state.modalTrigger = document.activeElement;
     document.getElementById("modal-title").textContent = title;
-    document.getElementById("modal-body").innerHTML = html;
-    document.getElementById("modal-backdrop").classList.remove("hidden");
+    body.innerHTML = html;
+    body.querySelectorAll(".field").forEach((field, index) => {
+      const label = field.querySelector("label");
+      const control = field.querySelector("input, select, textarea");
+      if (label && control && !control.closest("label")) {
+        control.id ||= `modal-field-${index}`;
+        label.htmlFor = control.id;
+      }
+    });
+    backdrop.classList.remove("hidden");
+    document.getElementById("app").inert = true;
+    (body.querySelector("input:not([readonly]), select, textarea") || document.getElementById("modal-close")).focus();
   }
 
   function closeModal() {
-    document.getElementById("modal-backdrop").classList.add("hidden");
+    const backdrop = document.getElementById("modal-backdrop");
+    if (backdrop.classList.contains("hidden")) return;
+    backdrop.classList.add("hidden");
+    document.getElementById("app").inert = false;
     document.getElementById("modal-body").innerHTML = "";
+    const trigger = state.modalTrigger?.isConnected ? state.modalTrigger : document.getElementById("btn-home");
+    trigger?.focus();
+    state.modalTrigger = null;
   }
 
   function getActiveMember() {
     if (!state.currentTrip) return null;
     return (
       state.currentTrip.members.find((m) => m.id === Number(state.activeMemberId)) ||
-      state.currentTrip.members[0] ||
       null
     );
   }
@@ -167,7 +200,7 @@
     grid.innerHTML = state.trips
       .map(
         (t) => `
-      <div class="card trip-card" data-trip-id="${t.id}">
+      <a class="card trip-card" href="/?trip=${t.id}" data-trip-id="${t.id}">
         <div class="trip-card-top">
           <div>
             <h3>${escapeHtml(t.name)}</h3>
@@ -183,12 +216,16 @@
           <span>${t.member_count} members • ${t.stop_count} stops</span>
           <strong>${escapeHtml(t.formatted_total)}</strong>
         </div>
-      </div>`
+      </a>`
       )
       .join("");
 
     grid.querySelectorAll(".trip-card").forEach((card) => {
-      card.addEventListener("click", () => openTrip(Number(card.dataset.tripId)));
+      card.addEventListener("click", (event) => {
+        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openTrip(Number(card.dataset.tripId)).catch((error) => toast(error.message, "error"));
+      });
     });
   }
 
@@ -209,15 +246,13 @@
   /* ================= TRIP WORKSPACE ================= */
   async function openTrip(tripId, reconnectSse = true) {
     const data = await api(`/api/trips/${tripId}`);
+    const priorDemoMember = state.currentTrip?.id === tripId ? state.activeMemberId : null;
     state.currentTrip = data.trip;
-
-    // Pick active member from saved session or first member
-    const saved = state.sessions[String(tripId)];
-    const validSaved = saved && state.currentTrip.members.find((m) => m.id === Number(saved.memberId));
-    if (validSaved) {
-      state.activeMemberId = validSaved.id;
-    } else if (!state.currentTrip.members.find((m) => m.id === Number(state.activeMemberId))) {
-      state.activeMemberId = state.currentTrip.members[0]?.id || null;
+    if (data.trip.is_demo) {
+      const selected = data.trip.members.find((m) => m.id === priorDemoMember || m.id === data.viewer_id);
+      state.activeMemberId = selected?.id ?? data.trip.members[0]?.id ?? null;
+    } else {
+      state.activeMemberId = data.viewer_id;
     }
 
     document.getElementById("home-view").classList.add("hidden");
@@ -233,16 +268,23 @@
   function connectSSE(tripId) {
     if (state.sse) state.sse.close();
     const sse = new EventSource(`/api/trips/${tripId}/events`);
+    const refreshCurrentTrip = async () => {
+      const data = await api(`/api/trips/${tripId}`);
+      if (state.sse !== sse || state.currentTrip?.id !== tripId) return;
+      if (data.trip.version < state.currentTrip.version && !data.trip.is_demo) return;
+      if (data.trip.version === state.currentTrip.version && !data.trip.is_demo) return;
+      state.currentTrip = data.trip;
+      renderTripAll();
+    };
     sse.onopen = () => {
       document.getElementById("live-text").textContent = "Live Synced";
+      refreshCurrentTrip().catch(() => {});
     };
     sse.onmessage = async (evt) => {
       try {
         const msg = JSON.parse(evt.data);
         if (msg.type && msg.type !== "connected") {
-          const fresh = await api(`/api/trips/${tripId}`);
-          state.currentTrip = fresh.trip;
-          renderTripAll();
+          await refreshCurrentTrip();
         }
       } catch {
         // Ignore heartbeat parse
@@ -258,12 +300,14 @@
     const t = state.currentTrip;
     if (!t) return;
 
-    // Persona switcher
+    // Public demo visitors can switch roles. Private trips use the signed-in member.
     const select = document.getElementById("active-member-select");
-    select.innerHTML = t.members
+    select.hidden = !t.is_demo;
+    select.innerHTML = (t.is_demo ? t.members : [])
       .map((m) => `<option value="${m.id}" ${m.id === state.activeMemberId ? "selected" : ""}>${escapeHtml(m.name)}${m.is_active ? "" : " (Left)"}</option>`)
       .join("");
     const activeMem = getActiveMember();
+    document.getElementById("active-member-name").textContent = t.is_demo ? "" : activeMem?.name || "";
     const roleBadge = document.getElementById("active-role-badge");
     roleBadge.textContent = activeMem?.role === "admin" ? "Admin" : "Member";
     roleBadge.className = `role-badge ${activeMem?.role === "admin" ? "admin" : ""}`;
@@ -293,6 +337,7 @@
       closeBtn.textContent = "Close Trip & Settle";
       closeBtn.className = "btn btn-amber btn-sm";
     }
+    document.getElementById("btn-trip-settings").hidden = !isCurrentAdmin();
     closeBtn.disabled = !isCurrentAdmin();
     closeBtn.title = isCurrentAdmin() ? "" : "Only Trip Admin can close/reopen the trip";
 
@@ -301,6 +346,48 @@
     renderBalancesTab();
     renderSettlementTab();
     renderMembersTab();
+    renderTripGuide();
+  }
+
+  function renderTripGuide() {
+    const trip = state.currentTrip;
+    const member = getActiveMember();
+    const balance = trip.financials.member_balances.find((item) => item.member_id === member?.id);
+    const openPayments = trip.financials.settlements.filter((payment) => !payment.is_paid);
+    const outgoing = openPayments.filter((payment) => payment.from_member_id === member?.id);
+    const incoming = openPayments.filter((payment) => payment.to_member_id === member?.id);
+    const total = (payments) => fmtMoney(payments.reduce((sum, payment) => sum + payment.amount_minor, 0)
+      / (trip.base_currency === "JPY" ? 1 : 100), trip.base_currency);
+    const message = document.getElementById("trip-guide-message");
+    const button = document.getElementById("trip-guide-action");
+    let action;
+
+    if (trip.status === "closed") {
+      const amounts = [
+        outgoing.length ? `You still owe ${total(outgoing)}.` : "",
+        incoming.length ? `You are still owed ${total(incoming)}.` : "",
+      ].filter(Boolean);
+      message.textContent = amounts.join(" ") || (openPayments.length
+        ? `${openPayments.length} group payment${openPayments.length === 1 ? "" : "s"} remain. Your payments are up to date.`
+        : "All settlement payments are complete.");
+      action = ["View settlement", () => switchTab("settlement")];
+    } else if (trip.members.length === 1) {
+      message.textContent = "You’re the only member so far. Invite your group before adding shared expenses.";
+      action = ["Invite group", openShareModal];
+    } else if (!trip.expenses.length) {
+      message.textContent = "Record your first shared expense. TripSplit selects participants who were on the trip that day.";
+      action = ["Add first expense", () => openExpenseModal(null)];
+    } else if (isCurrentAdmin() && trip.end_date < new Date().toISOString().slice(0, 10)) {
+      message.textContent = "The planned trip dates have ended. Review the balances and close the trip when every expense is recorded.";
+      action = ["Review balances", () => switchTab("balances")];
+    } else {
+      const net = balance?.net || 0;
+      message.textContent = net === 0 ? "Your recorded payments and shares are balanced."
+        : `You ${net < 0 ? "owe" : "are owed"} ${fmtMoney(Math.abs(net), trip.base_currency)} based on the expenses recorded so far.`;
+      action = ["Review balances", () => switchTab("balances")];
+    }
+    button.textContent = action[0];
+    button.onclick = action[1];
   }
 
   /* ================= ROUTE & MAP TAB ================= */
@@ -698,7 +785,11 @@
     renderCategoryChart(fin, t.base_currency);
     renderDailyChart(fin, t.base_currency);
     renderPaidConsumedChart(fin, t.base_currency);
-    renderSettlementRows(document.getElementById("final-settlement-list"), fin.settlements, t, true);
+    const finalList = document.getElementById("final-settlement-list");
+    renderSettlementRows(finalList, fin.settlements, t, t.status === "closed");
+    document.getElementById("settlement-description").textContent = t.status === "closed"
+      ? "Record payments here as they are made."
+      : "Preview the transfers here. Close the trip before recording payments.";
   }
 
   function renderCategoryChart(fin, currency) {
@@ -826,7 +917,7 @@
         <div style="display:flex;align-items:center;gap:10px">
           <span class="settlement-amt">${escapeHtml(s.formatted)}</span>
           ${
-            allowMark
+            allowMark && (isCurrentAdmin() || [s.from_member_id, s.to_member_id].includes(state.activeMemberId))
               ? `<button class="btn ${s.is_paid ? "btn-emerald" : "btn-outline"} btn-xs" data-mark-settlement='${JSON.stringify({
                   from_member_id: s.from_member_id,
                   to_member_id: s.to_member_id,
@@ -1007,8 +1098,6 @@
             initial_stops: stops,
           }),
         });
-        saveSession(res.trip.id, res.member.id, res.member.session_token);
-        state.activeMemberId = res.member.id;
         closeModal();
         await openTrip(res.trip.id);
         toast("Trip created! Share the join code with your group.", "success");
@@ -1066,8 +1155,6 @@
             joined_at: joinedAt || null,
           }),
         });
-        saveSession(res.trip.id, res.member.id, res.member.session_token);
-        state.activeMemberId = res.member.id;
         closeModal();
         await openTrip(res.trip.id);
         toast(res.rejoined ? `Welcome back, ${res.member.name}!` : `Joined as ${res.member.name}!`, "success");
@@ -1427,7 +1514,7 @@
             <option value="left" ${!member.is_active ? "selected" : ""}>Left / Inactive from a date</option>
           </select>
         </div>
-        <div class="field" id="mem-left-wrap" class="${member.is_active ? "hidden" : ""}">
+        <div class="field ${member.is_active ? "hidden" : ""}" id="mem-left-wrap">
           <label>Left Effective Date &amp; Time (not charged after this)</label>
           <input type="datetime-local" name="left_at" value="${escapeHtml((member.left_at || new Date().toISOString()).slice(0, 16))}" />
         </div>
@@ -1464,6 +1551,45 @@
     });
   }
 
+  function openTripSettings() {
+    const trip = state.currentTrip;
+    if (!isCurrentAdmin()) return;
+    const currencies = Object.keys(CURRENCY_SYMBOLS).map((currency) =>
+      `<option value="${currency}" ${currency === trip.base_currency ? "selected" : ""}>${currency}</option>`
+    ).join("");
+    openModal("Trip Settings", `
+      <form id="form-trip-settings" class="form-grid">
+        <div class="field"><label>Trip name</label><input name="name" maxlength="140" required value="${escapeHtml(trip.name)}" /></div>
+        <div class="form-row-2">
+          <div class="field"><label>Start date</label><input type="date" name="start_date" required value="${escapeHtml(trip.start_date)}" /></div>
+          <div class="field"><label>End date</label><input type="date" name="end_date" required value="${escapeHtml(trip.end_date)}" /></div>
+        </div>
+        <div class="field">
+          <label>Base currency</label>
+          <select name="base_currency" ${trip.expenses.length ? "disabled" : ""}>${currencies}</select>
+          ${trip.expenses.length ? '<span class="muted">Currency is fixed after the first expense.</span>' : ""}
+        </div>
+        <button class="btn btn-primary" type="submit">Save settings</button>
+      </form>
+    `);
+    document.getElementById("form-trip-settings").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const fields = Object.fromEntries(new FormData(event.currentTarget));
+      try {
+        const response = await api(`/api/trips/${trip.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ...fields, expected_version: trip.version }),
+        });
+        state.currentTrip = response.trip;
+        closeModal();
+        renderTripAll();
+        toast("Trip settings saved.", "success");
+      } catch (error) {
+        toast(error.message, "error");
+      }
+    });
+  }
+
   function openShareModal() {
     const t = state.currentTrip;
     const shareUrl = `${window.location.origin}/join/${t.join_code}`;
@@ -1485,8 +1611,15 @@
     `
     );
     document.getElementById("btn-copy-invite").addEventListener("click", async () => {
-      await navigator.clipboard.writeText(shareUrl).catch(() => {});
-      toast("Invite link copied!", "success");
+      try {
+        await navigator.clipboard.writeText(shareUrl);
+        toast("Invite link copied.", "success");
+      } catch {
+        const input = document.getElementById("share-url-inp");
+        input.focus();
+        input.select();
+        toast("Copy the selected invite link.", "info");
+      }
     });
   }
 
@@ -1494,6 +1627,24 @@
   function bindEvents() {
     document.getElementById("btn-home").addEventListener("click", showHome);
     document.getElementById("modal-close").addEventListener("click", closeModal);
+    document.getElementById("modal-dialog").addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeModal();
+      } else if (event.key === "Tab") {
+        const focusable = [...event.currentTarget.querySelectorAll("button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]")]
+          .filter((control) => control.getClientRects().length > 0);
+        const first = focusable[0];
+        const last = focusable.at(-1);
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    });
     document.getElementById("modal-backdrop").addEventListener("click", (e) => {
       if (e.target.id === "modal-backdrop") closeModal();
     });
@@ -1502,9 +1653,13 @@
     document.getElementById("btn-open-join-modal").addEventListener("click", () => openJoinTripModal(""));
 
     document.getElementById("btn-open-demo").addEventListener("click", async () => {
-      await loadTrips();
-      const demo = state.trips.find((t) => t.is_demo) || state.trips[0];
-      if (demo) openTrip(demo.id);
+      try {
+        await loadTrips();
+        const demo = state.trips.find((t) => t.is_demo);
+        if (demo) await openTrip(demo.id);
+      } catch (error) {
+        toast(error.message, "error");
+      }
     });
 
     document.getElementById("btn-reset-demo").addEventListener("click", async () => {
@@ -1535,8 +1690,11 @@
     });
 
     document.getElementById("btn-add-member-direct").addEventListener("click", () => {
-      if (state.currentTrip) openJoinTripModal(state.currentTrip.join_code);
+      if (state.currentTrip?.is_demo) openJoinTripModal(state.currentTrip.join_code);
+      else if (state.currentTrip) openShareModal();
     });
+
+    document.getElementById("btn-trip-settings").addEventListener("click", openTripSettings);
 
     document.getElementById("btn-close-reopen-trip").addEventListener("click", async () => {
       const t = state.currentTrip;
@@ -1559,6 +1717,20 @@
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+      btn.addEventListener("keydown", (event) => {
+        const tabs = [...document.querySelectorAll(".tab-btn")];
+        const index = tabs.indexOf(btn);
+        const adjacent = {
+          ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          ArrowRight: (index + 1) % tabs.length,
+          Home: 0,
+          End: tabs.length - 1,
+        }[event.key];
+        if (adjacent === undefined) return;
+        event.preventDefault();
+        switchTab(tabs[adjacent].dataset.tab);
+        tabs[adjacent].focus();
+      });
     });
 
     document.getElementById("exp-search").addEventListener("input", (e) => {
@@ -1581,8 +1753,12 @@
           ? t.financials.settlements.map((s) => `• ${s.from_name} pays ${s.to_name} ${s.formatted}${s.is_paid ? " (Paid)" : ""}`)
           : ["All settled!"]),
       ];
-      await navigator.clipboard.writeText(lines.join("\n")).catch(() => {});
-      toast("Settlement summary copied to clipboard!", "success");
+      try {
+        await navigator.clipboard.writeText(lines.join("\n"));
+        toast("Settlement summary copied.", "success");
+      } catch {
+        toast("Clipboard unavailable. You can still export the settlement as a CSV.", "error");
+      }
     });
 
     document.getElementById("btn-export-csv").addEventListener("click", () => {
@@ -1593,7 +1769,12 @@
 
   function switchTab(tabName) {
     state.activeTab = tabName;
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".tab-btn").forEach((button) => {
+      const selected = button.dataset.tab === tabName;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+    });
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `tab-${tabName}`));
     if (tabName === "route" && state.leafletMap) {
       setTimeout(() => state.leafletMap.invalidateSize(), 100);
@@ -1602,6 +1783,7 @@
 
   async function init() {
     bindEvents();
+    await migrateSavedSessions();
     await loadTrips();
 
     // Check /join/CODE or ?trip=ID

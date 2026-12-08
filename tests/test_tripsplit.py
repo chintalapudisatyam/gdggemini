@@ -329,3 +329,129 @@ def test_edge_case_insert_stop_travel_mode_and_concurrency(client: TestClient):
     )
     assert closed.status_code == 200
     assert closed.json()["trip"]["status"] == "closed"
+
+
+@pytest.fixture()
+def private_trip(client: TestClient):
+    response = client.post(
+        "/api/trips",
+        json={
+            "name": "Weekend in Jaipur",
+            "origin": "Delhi",
+            "destination": "Jaipur",
+            "start_date": "2026-12-08",
+            "end_date": "2026-12-10",
+            "creator_name": "Trip Owner",
+        },
+    )
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_private_trip_sessions_and_roles(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    owner = private_trip["member"]
+    url = f"/api/trips/{trip['id']}"
+    invite = f"/api/trips/join/{trip['join_code']}"
+
+    with TestClient(app) as guest:
+        assert all(item["id"] != trip["id"] for item in guest.get("/api/trips").json()["trips"])
+        assert guest.get(url).status_code == 401
+        assert guest.get(f"{url}/export").status_code == 401
+        assert guest.get(f"{url}/events").status_code == 401
+        assert guest.post(f"{url}/close", headers={"X-Member-Id": str(owner["id"])}).status_code == 401
+        assert guest.get(invite).status_code == 200
+
+        duplicate = guest.post(invite, json={"name": owner["name"]})
+        assert duplicate.status_code == 409
+        assert "session_token" not in duplicate.text
+        joined = guest.post(invite, json={"name": "Second Traveler"})
+        assert joined.status_code == 201
+        assert joined.json()["member"]["role"] == "member"
+        assert "HttpOnly" in joined.headers["set-cookie"]
+        assert guest.get(url).json()["viewer_id"] == joined.json()["member"]["id"]
+        assert guest.post(f"{url}/close").status_code == 403
+
+    assert client.get(url).json()["viewer_id"] == owner["id"]
+    assert client.post(f"{url}/close").status_code == 200
+    assert client.post(f"{url}/reopen").status_code == 200
+
+
+def test_stale_transaction_cannot_reserve_the_same_trip_version(private_trip):
+    from fastapi import HTTPException
+    from sqlalchemy.orm import Session
+    from app.main import _reserve_trip_version
+    from app.models import Trip
+
+    trip_id = private_trip["trip"]["id"]
+    with Session(engine) as first, Session(engine) as second:
+        first_copy = first.get(Trip, trip_id)
+        second_copy = second.get(Trip, trip_id)
+        assert first_copy.version == second_copy.version == 1
+
+        _reserve_trip_version(first, first_copy, 1)
+        first_copy.name = "Accepted edit"
+        first.commit()
+
+        with pytest.raises(HTTPException) as conflict:
+            _reserve_trip_version(second, second_copy, 1)
+        assert conflict.value.status_code == 409
+        second.rollback()
+
+    with Session(engine) as fresh:
+        saved = fresh.get(Trip, trip_id)
+        assert saved.name == "Accepted edit"
+        assert saved.version == 2
+
+
+def test_closed_trip_only_records_transfers_from_the_plan(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    owner = private_trip["member"]
+    url = f"/api/trips/{trip['id']}"
+    with TestClient(app) as traveler:
+        invited = traveler.post(
+            f"/api/trips/join/{trip['join_code']}",
+            json={"name": "Guest", "joined_at": "2026-12-08T09:00"},
+        ).json()["member"]
+
+        expense = client.post(f"{url}/expenses", json={
+            "title": "Lunch",
+            "amount": 1.01,
+            "expense_date": "2026-12-09",
+            "paid_by_id": owner["id"],
+        })
+        assert expense.status_code == 201
+        plan = expense.json()["trip"]["financials"]["settlements"]
+        assert len(plan) == 1
+        payment = {key: plan[0][key] for key in ("from_member_id", "to_member_id", "amount_minor")}
+        assert payment["from_member_id"] == invited["id"]
+        assert payment["amount_minor"] == 50
+
+        assert traveler.post(f"{url}/settlements/mark", json=payment).status_code == 400
+        assert client.post(f"{url}/close").status_code == 200
+        assert traveler.post(f"{url}/settlements/mark", json={**payment, "amount_minor": 51}).status_code == 400
+        saved = traveler.post(f"{url}/settlements/mark", json=payment)
+        assert saved.status_code == 200
+        assert saved.json()["trip"]["financials"]["settlements"][0]["is_paid"]
+        assert client.post(f"{url}/reopen").status_code == 400
+
+
+def test_rejects_invalid_expense_changes_without_mutating_trip(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    url = f"/api/trips/{trip['id']}"
+    common = {
+        "title": "Meals",
+        "amount": 30,
+        "expense_date": "2026-12-09",
+        "paid_by_id": private_trip["member"]["id"],
+    }
+    for invalid in (
+        {"amount": 0.001},
+        {"expense_date": "2026-02-31"},
+        {"split_type": "exact"},
+    ):
+        result = client.post(f"{url}/expenses", json={**common, **invalid})
+        assert result.status_code == 400
+    after = client.get(url).json()["trip"]
+    assert after["version"] == trip["version"]
+    assert after["expenses"] == []
