@@ -7,14 +7,35 @@ import json
 from collections import defaultdict
 from datetime import datetime, timezone
 
+MAX_SUBSCRIBERS_PER_TRIP = 50
+MAX_TOTAL_SUBSCRIBERS = 500
+
+
+class SubscriberLimitError(Exception):
+    """Raised when SSE subscriber capacity is exceeded."""
+
 
 class TripRealtimeHub:
     """Broadcasts trip update events to all connected SSE clients for a trip."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_per_trip: int = MAX_SUBSCRIBERS_PER_TRIP,
+        max_total: int = MAX_TOTAL_SUBSCRIBERS,
+    ) -> None:
         self._subscribers: dict[int, set[asyncio.Queue[str]]] = defaultdict(set)
+        self._max_per_trip = max_per_trip
+        self._max_total = max_total
+
+    @property
+    def total_subscribers(self) -> int:
+        return sum(len(subs) for subs in self._subscribers.values())
 
     def subscribe(self, trip_id: int) -> asyncio.Queue[str]:
+        if len(self._subscribers[trip_id]) >= self._max_per_trip:
+            raise SubscriberLimitError("Too many live connections for this trip.")
+        if self.total_subscribers >= self._max_total:
+            raise SubscriberLimitError("Server live connection capacity reached.")
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=50)
         self._subscribers[trip_id].add(queue)
         return queue

@@ -16,7 +16,7 @@
     <header class="topbar">
       <div class="topbar-inner">
         <div class="brand-group">
-          <button id="btn-home" class="brand-btn" title="All Trips">
+          <button type="button" id="btn-home" class="brand-btn" title="All Trips">
             <span class="brand-logo">TS</span>
             <span class="brand-name">TripSplit</span>
           </button>
@@ -33,8 +33,8 @@
             <strong id="active-member-name"></strong>
             <span id="active-role-badge" class="role-badge">Member</span>
           </div>
-          <button id="btn-share-trip" class="btn btn-ghost btn-sm">Invite</button>
-          <button id="btn-quick-expense" class="btn btn-primary btn-sm">+ Expense</button>
+          <button type="button" id="btn-share-trip" class="btn btn-ghost btn-sm">Invite</button>
+          <button type="button" id="btn-quick-expense" class="btn btn-primary btn-sm">+ Expense</button>
         </div>
       </div>
     </header>
@@ -50,9 +50,9 @@
               Build shared routes with different travel modes, track expenses with automatic late-joiner &amp; early-leaver rules, and get a minimised end-of-trip settlement plan.
             </p>
             <div class="hero-cta">
-              <button id="btn-open-demo" class="btn btn-primary btn-lg">Explore Rajasthan Trip Demo</button>
-              <button id="btn-open-create-modal" class="btn btn-outline btn-lg">+ Create New Trip</button>
-              <button id="btn-open-join-modal" class="btn btn-ghost btn-lg">Join with Code</button>
+              <button type="button" id="btn-open-demo" class="btn btn-primary btn-lg">Explore Rajasthan Trip Demo</button>
+              <button type="button" id="btn-open-create-modal" class="btn btn-outline btn-lg">+ Create New Trip</button>
+              <button type="button" id="btn-open-join-modal" class="btn btn-ghost btn-lg">Join with Code</button>
             </div>
           </div>
           <div class="hero-highlights">
@@ -73,7 +73,7 @@
 
         <div class="section-head">
           <h2 id="home-trips-heading" tabindex="-1">Active &amp; Recent Trips</h2>
-          <button id="btn-reset-demo" class="btn btn-ghost btn-sm">Reset Rajasthan Demo</button>
+          <button type="button" id="btn-reset-demo" class="btn btn-ghost btn-sm">Reset Rajasthan Demo</button>
         </div>
         <div id="trips-grid" class="trips-grid"></div>
       </section>
@@ -109,8 +109,8 @@
               <strong id="banner-stop-count">0</strong>
             </div>
             <div class="trip-banner-btns">
-              <button id="btn-trip-settings" class="btn btn-outline btn-sm" hidden>Trip Settings</button>
-              <button id="btn-close-reopen-trip" class="btn btn-amber btn-sm">Close Trip &amp; Settle</button>
+              <button type="button" id="btn-trip-settings" class="btn btn-outline btn-sm" hidden>Trip Settings</button>
+              <button type="button" id="btn-close-reopen-trip" class="btn btn-amber btn-sm">Close Trip &amp; Settle</button>
             </div>
           </div>
         </div>
@@ -124,11 +124,11 @@
         </section>
 
         <nav class="tab-bar" role="tablist" aria-label="Trip workspace">
-          <button class="tab-btn active" id="tab-button-route" data-tab="route" role="tab" aria-controls="tab-route" aria-selected="true" tabindex="0">Route &amp; Map</button>
-          <button class="tab-btn" id="tab-button-expenses" data-tab="expenses" role="tab" aria-controls="tab-expenses" aria-selected="false" tabindex="-1">Expenses <span id="tab-exp-count" class="count-pill">0</span></button>
-          <button class="tab-btn" id="tab-button-balances" data-tab="balances" role="tab" aria-controls="tab-balances" aria-selected="false" tabindex="-1">Live Balances</button>
-          <button class="tab-btn" id="tab-button-settlement" data-tab="settlement" role="tab" aria-controls="tab-settlement" aria-selected="false" tabindex="-1">Settlement &amp; Analytics</button>
-          <button class="tab-btn" id="tab-button-members" data-tab="members" role="tab" aria-controls="tab-members" aria-selected="false" tabindex="-1">Members &amp; Activity</button>
+          <button type="button" class="tab-btn active" id="tab-button-route" data-tab="route" role="tab" aria-controls="tab-route" aria-selected="true" tabindex="0">Route &amp; Map</button>
+          <button type="button" class="tab-btn" id="tab-button-expenses" data-tab="expenses" role="tab" aria-controls="tab-expenses" aria-selected="false" tabindex="-1">Expenses <span id="tab-exp-count" class="count-pill">0</span></button>
+          <button type="button" class="tab-btn" id="tab-button-balances" data-tab="balances" role="tab" aria-controls="tab-balances" aria-selected="false" tabindex="-1">Live Balances</button>
+          <button type="button" class="tab-btn" id="tab-button-settlement" data-tab="settlement" role="tab" aria-controls="tab-settlement" aria-selected="false" tabindex="-1">Settlement &amp; Analytics</button>
+          <button type="button" class="tab-btn" id="tab-button-members" data-tab="members" role="tab" aria-controls="tab-members" aria-selected="false" tabindex="-1">Members &amp; Activity</button>
         </nav>
 
         <!-- Tab 1: Route & Map -->
@@ -140,7 +140,7 @@
                   <h2>Multi-Stop Route Timeline</h2>
                   <p class="muted">Insert stops anywhere, reorder, set stay durations, and choose travel modes per leg.</p>
                 </div>
-                <button id="btn-add-stop-top" class="btn btn-primary btn-sm">+ Add Stop</button>
+                <button type="button" id="btn-add-stop-top" class="btn btn-primary btn-sm">+ Add Stop</button>
               </div>
               <div id="route-timeline" class="route-timeline"></div>
             </div>
@@ -164,7 +164,7 @@
                     <h3 id="sugg-title">Stop Guide</h3>
                     <p id="sugg-subtitle" class="muted">Places, local food &amp; travel tips</p>
                   </div>
-                  <button id="btn-close-sugg" class="btn btn-ghost btn-xs">Close</button>
+                  <button type="button" id="btn-close-sugg" class="btn btn-ghost btn-xs">Close</button>
                 </div>
                 <div id="sugg-body" class="sugg-body"></div>
               </div>
@@ -191,7 +191,7 @@
                   <option value="shopping">Shopping</option>
                   <option value="other">Other</option>
                 </select>
-                <button id="btn-add-expense-tab" class="btn btn-primary btn-sm">+ Add Expense</button>
+                <button type="button" id="btn-add-expense-tab" class="btn btn-primary btn-sm">+ Add Expense</button>
               </div>
             </div>
             <div id="expenses-list" class="expenses-list"></div>
@@ -250,9 +250,9 @@
                 <p class="muted" id="settlement-description"></p>
               </div>
               <div class="action-row">
-                <button id="btn-copy-settlement" class="btn btn-outline btn-sm">Copy Summary</button>
-                <button id="btn-export-csv" class="btn btn-ghost btn-sm">Export CSV</button>
-                <button id="btn-print-report" class="btn btn-ghost btn-sm">Print Report</button>
+                <button type="button" id="btn-copy-settlement" class="btn btn-outline btn-sm">Copy Summary</button>
+                <button type="button" id="btn-export-csv" class="btn btn-ghost btn-sm">Export CSV</button>
+                <button type="button" id="btn-print-report" class="btn btn-ghost btn-sm">Print Report</button>
               </div>
             </div>
             <div id="final-settlement-list" class="settlement-list"></div>
@@ -268,7 +268,7 @@
                   <h3>Trip Group Members</h3>
                   <p class="muted">Manage roles, join timestamps, and early departures.</p>
                 </div>
-                <button id="btn-add-member-direct" class="btn btn-primary btn-sm">+ Add / Invite Member</button>
+                <button type="button" id="btn-add-member-direct" class="btn btn-primary btn-sm">+ Add / Invite Member</button>
               </div>
               <div id="members-list" class="members-list"></div>
             </div>
@@ -290,7 +290,7 @@
     <div id="modal-dialog" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-header">
         <h3 id="modal-title">Modal</h3>
-        <button id="modal-close" aria-label="Close dialog" class="btn btn-ghost btn-xs">✕</button>
+        <button type="button" id="modal-close" aria-label="Close dialog" class="btn btn-ghost btn-xs">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>

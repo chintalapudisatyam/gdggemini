@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Optional
 import httpx
 
 from app.config import GEMINI_API_KEY
+
+_GEMINI_CACHE_TTL_SECONDS = 3600
+_GEMINI_CACHE_MAX_ITEMS = 128
+_gemini_cache: dict[str, tuple[float, dict]] = {}
 
 CITY_KNOWLEDGE: dict[str, dict] = {
     "delhi": {
@@ -212,6 +217,15 @@ async def get_stop_suggestions(
 
     # Optional Gemini API enrichment (advisory only; never touches money logic)
     if GEMINI_API_KEY:
+        cache_key = lower
+        now = time.monotonic()
+        cached = _gemini_cache.get(cache_key)
+        if cached and (now - cached[0]) < _GEMINI_CACHE_TTL_SECONDS:
+            return {
+                **cached[1],
+                "stop_name": stop_name,
+                "estimated_travel_minutes_from_prev": est_minutes,
+            }
         prompt = (
             f"Give concise travel suggestions for {stop_name} in JSON with keys: "
             'places_to_visit (array of 4 strings), local_food (array of 4 strings), travel_tip (1 sentence string).'
@@ -230,7 +244,7 @@ async def get_stop_suggestions(
                     data = resp.json()
                     text = data["candidates"][0]["content"]["parts"][0]["text"]
                     parsed = json.loads(text)
-                    return {
+                    result = {
                         "stop_name": stop_name,
                         "source": "gemini_ai",
                         "places_to_visit": parsed.get("places_to_visit", [])[:4],
@@ -238,6 +252,11 @@ async def get_stop_suggestions(
                         "travel_tip": parsed.get("travel_tip", ""),
                         "estimated_travel_minutes_from_prev": est_minutes,
                     }
+                    if len(_gemini_cache) >= _GEMINI_CACHE_MAX_ITEMS:
+                        oldest_key = min(_gemini_cache, key=lambda k: _gemini_cache[k][0])
+                        _gemini_cache.pop(oldest_key, None)
+                    _gemini_cache[cache_key] = (now, result)
+                    return result
         except Exception:
             pass
 

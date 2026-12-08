@@ -455,3 +455,258 @@ def test_rejects_invalid_expense_changes_without_mutating_trip(client: TestClien
     after = client.get(url).json()["trip"]
     assert after["version"] == trip["version"]
     assert after["expenses"] == []
+
+
+def test_percentage_and_weighted_splits_exact_allocation(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    owner_id = private_trip["member"]["id"]
+    with TestClient(app) as peer:
+        peer_id = peer.post(
+            f"/api/trips/join/{trip['join_code']}",
+            json={"name": "Peer", "joined_at": "2026-12-08"},
+        ).json()["member"]["id"]
+
+    # Percentage split: 33.33% / 66.67% on 100.00 INR
+    pct_res = client.post(
+        f"/api/trips/{trip['id']}/expenses",
+        json={
+            "title": "Cab",
+            "amount": 100.00,
+            "expense_date": "2026-12-08",
+            "paid_by_id": owner_id,
+            "split_type": "percentage",
+            "participants": [
+                {"member_id": owner_id, "share_value": 33.33},
+                {"member_id": peer_id, "share_value": 66.67},
+            ],
+        },
+    )
+    assert pct_res.status_code == 201
+    shares = pct_res.json()["trip"]["expenses"][0]["shares"]
+    assert sum(s["amount_minor"] for s in shares) == 10000
+
+    # Invalid percentage sum != 100
+    bad_pct = client.post(
+        f"/api/trips/{trip['id']}/expenses",
+        json={
+            "title": "Bad Pct",
+            "amount": 100.00,
+            "expense_date": "2026-12-08",
+            "paid_by_id": owner_id,
+            "split_type": "percentage",
+            "participants": [
+                {"member_id": owner_id, "share_value": 40},
+                {"member_id": peer_id, "share_value": 40},
+            ],
+        },
+    )
+    assert bad_pct.status_code == 400
+
+    # Weighted shares split: 1:2 on 10.00 INR (1000 minor)
+    wt_res = client.post(
+        f"/api/trips/{trip['id']}/expenses",
+        json={
+            "title": "Snacks",
+            "amount": 10.00,
+            "expense_date": "2026-12-08",
+            "paid_by_id": owner_id,
+            "split_type": "shares",
+            "participants": [
+                {"member_id": owner_id, "share_value": 1},
+                {"member_id": peer_id, "share_value": 2},
+            ],
+        },
+    )
+    assert wt_res.status_code == 201
+    wt_shares = {s["member_id"]: s["amount_minor"] for s in wt_res.json()["trip"]["expenses"][0]["shares"]}
+    assert sum(wt_shares.values()) == 1000
+    assert wt_shares[peer_id] in (666, 667)
+
+
+def test_multicurrency_and_zero_decimal_jpy(client: TestClient):
+    res = client.post(
+        "/api/trips",
+        json={
+            "name": "Tokyo Hop",
+            "origin": "Delhi",
+            "destination": "Tokyo",
+            "start_date": "2026-12-08",
+            "end_date": "2026-12-12",
+            "base_currency": "JPY",
+            "creator_name": "Ken",
+        },
+    )
+    assert res.status_code == 201
+    trip = res.json()["trip"]
+    ken_id = res.json()["member"]["id"]
+
+    # Foreign USD expense converted to JPY at 150.0
+    exp_res = client.post(
+        f"/api/trips/{trip['id']}/expenses",
+        json={
+            "title": "JR Pass",
+            "amount": 200.0,
+            "currency": "USD",
+            "exchange_rate": 150.0,
+            "expense_date": "2026-12-09",
+            "paid_by_id": ken_id,
+        },
+    )
+    assert exp_res.status_code == 201
+    exp = exp_res.json()["trip"]["expenses"][0]
+    assert exp["amount_minor"] == 30000
+    assert exp["original_currency"] == "USD"
+    assert exp["formatted_amount"] == "¥30,000"
+
+
+def test_csv_export_formula_neutralization_and_json_export(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    owner_id = private_trip["member"]["id"]
+    client.post(
+        f"/api/trips/{trip['id']}/expenses",
+        json={
+            "title": "=cmd|' /C calc'!A0",
+            "amount": 50.0,
+            "expense_date": "2026-12-08",
+            "paid_by_id": owner_id,
+        },
+    )
+    csv_res = client.get(f"/api/trips/{trip['id']}/export?format=csv")
+    assert csv_res.status_code == 200
+    assert "text/csv" in csv_res.headers["content-type"]
+    assert "'=cmd|" in csv_res.text
+
+    json_res = client.get(f"/api/trips/{trip['id']}/export?format=json")
+    assert json_res.status_code == 200
+    assert json_res.json()["id"] == trip["id"]
+
+
+def test_stop_reorder_delete_and_minimum_two_stops(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    url = f"/api/trips/{trip['id']}"
+    # Cannot delete when only 2 stops exist
+    del_fail = client.delete(f"{url}/stops/{trip['stops'][0]['id']}")
+    assert del_fail.status_code == 400
+
+    # Add a third stop, reorder, then delete
+    added = client.post(f"{url}/stops", json={"name": "Ajmer", "travel_mode_from_prev": "train"})
+    assert added.status_code == 201
+    stops = added.json()["trip"]["stops"]
+    assert len(stops) == 3
+
+    reordered = client.post(
+        f"{url}/stops/reorder",
+        json={"stop_ids": [stops[2]["id"], stops[1]["id"], stops[0]["id"]]},
+    )
+    assert reordered.status_code == 200
+    assert [s["name"] for s in reordered.json()["trip"]["stops"]] == ["Jaipur", "Ajmer", "Delhi"]
+
+    deleted = client.delete(f"{url}/stops/{stops[1]['id']}")
+    assert deleted.status_code == 200
+    assert len(deleted.json()["trip"]["stops"]) == 2
+
+
+def test_trip_update_currency_lock_and_reopen_flow(client: TestClient, private_trip):
+    trip = private_trip["trip"]
+    owner_id = private_trip["member"]["id"]
+    url = f"/api/trips/{trip['id']}"
+
+    # Update trip name and currency before expenses
+    up = client.patch(url, json={"name": "Jaipur Royal", "base_currency": "USD"})
+    assert up.status_code == 200
+    assert up.json()["trip"]["base_currency"] == "USD"
+
+    # Add expense, then currency change must be blocked
+    exp = client.post(
+        f"{url}/expenses",
+        json={"title": "Tickets", "amount": 20, "expense_date": "2026-12-08", "paid_by_id": owner_id},
+    )
+    assert exp.status_code == 201
+    exp_id = exp.json()["expense_id"]
+
+    blocked_curr = client.patch(url, json={"base_currency": "EUR"})
+    assert blocked_curr.status_code == 400
+
+    # Close and reopen (no paid settlements yet)
+    assert client.post(f"{url}/close").status_code == 200
+    assert client.delete(f"{url}/expenses/{exp_id}").status_code == 400
+    assert client.post(f"{url}/reopen").status_code == 200
+    assert client.delete(f"{url}/expenses/{exp_id}").status_code == 200
+
+
+def test_suggestions_curated_and_fallback(client: TestClient):
+    curated = client.get("/api/suggestions", params={"stop_name": "Jaipur", "prev_stop_name": "Delhi", "travel_mode": "train"})
+    assert curated.status_code == 200
+    data = curated.json()
+    assert data["source"] == "curated_travel_guide"
+    assert len(data["places_to_visit"]) == 4
+    assert data["estimated_travel_minutes_from_prev"] is not None
+
+    fallback = client.get("/api/suggestions", params={"stop_name": "Hampi"})
+    assert fallback.status_code == 200
+    assert fallback.json()["source"] == "smart_fallback"
+
+
+def test_health_meta_and_security_headers(client: TestClient):
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in health.headers["content-security-policy"]
+    assert health.headers["permissions-policy"]
+
+    meta = client.get("/api/meta")
+    assert meta.status_code == 200
+    assert "INR" in meta.json()["currencies"]
+
+    demo = client.get("/api/trips")
+    assert demo.status_code == 200
+    assert "no-store" in demo.headers["cache-control"]
+
+
+def test_schema_validation_bounds_and_greedy_settlement_fallback(client: TestClient, private_trip):
+    from app.settlement import simplify_debts
+
+    trip = private_trip["trip"]
+    owner_id = private_trip["member"]["id"]
+    url = f"/api/trips/{trip['id']}"
+
+    # Invalid coordinates
+    bad_stop = client.post(f"{url}/stops", json={"name": "Nowhere", "latitude": 120.0})
+    assert bad_stop.status_code == 422
+
+    # Oversized notes (> 1000 chars)
+    bad_exp = client.post(
+        f"{url}/expenses",
+        json={
+            "title": "Dinner",
+            "amount": 100,
+            "expense_date": "2026-12-08",
+            "paid_by_id": owner_id,
+            "notes": "x" * 1001,
+        },
+    )
+    assert bad_exp.status_code == 422
+
+    # Greedy fallback for >14 non-zero balances (16 members)
+    balances = {i: (100 if i <= 8 else -100) for i in range(1, 17)}
+    transfers = simplify_debts(balances)
+    assert len(transfers) == 8
+    assert sum(t[2] for t in transfers) == 800
+
+
+def test_sse_hub_subscriber_limit():
+    import pytest
+    from app.realtime import SubscriberLimitError, TripRealtimeHub
+
+    hub = TripRealtimeHub(max_per_trip=2, max_total=3)
+    q1 = hub.subscribe(1)
+    q2 = hub.subscribe(1)
+    with pytest.raises(SubscriberLimitError):
+        hub.subscribe(1)
+    hub.subscribe(2)
+    with pytest.raises(SubscriberLimitError):
+        hub.subscribe(3)
+    hub.unsubscribe(1, q1)
+    hub.unsubscribe(1, q2)

@@ -388,8 +388,18 @@
       action = ["Review balances", () => switchTab("balances")];
     } else {
       const net = balance?.net || 0;
-      message.textContent = net === 0 ? "Your recorded payments and shares are balanced."
+      const netMsg = net === 0 ? "Your recorded payments and shares are balanced."
         : `You ${net < 0 ? "owe" : "are owed"} ${fmtMoney(Math.abs(net), trip.base_currency)} based on the expenses recorded so far.`;
+      const lateJoiners = trip.members.filter((m) => m.joined_at.slice(0, 10) > trip.start_date);
+      const earlyLeavers = trip.members.filter((m) => m.left_at);
+      const contextNotes = [];
+      if (lateJoiners.length) {
+        contextNotes.push(`${lateJoiners[0].name} joined on ${lateJoiners[0].joined_at.slice(0, 10)} (excluded from earlier expenses)`);
+      }
+      if (earlyLeavers.length) {
+        contextNotes.push(`${earlyLeavers[0].name} left early (excluded from later expenses)`);
+      }
+      message.textContent = contextNotes.length ? `${netMsg} ${contextNotes.join("; ")}.` : netMsg;
       action = ["Review balances", () => switchTab("balances")];
     }
     button.textContent = action[0];
